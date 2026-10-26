@@ -703,7 +703,7 @@ class IncomingMaterialSampleInspection(models.Model):
     no_of_cartons_to_be_opened = models.PositiveIntegerField(blank=True, null=True)
     retain_sample_quantity = models.CharField(max_length=255, blank=True, null=True)
     grn_number = models.CharField(max_length=100, blank=True, null=True)
-    received_total_number = models.PositiveIntegerField(blank=True, null=True)
+    received_total_number = models.DecimalField(max_digits=10, decimal_places=2, blank=True, null=True)
     received_total_unit = models.CharField(
         max_length=50,
         blank=True,
