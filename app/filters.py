@@ -3,9 +3,10 @@ from django.db.models import Q
 from app.models import Product, DynamicFormEntry
 import json
 from django.core.exceptions import FieldDoesNotExist
-from django.db.models import Q
+from django.db.models import Q, Exists, OuterRef
 from rest_framework.exceptions import ValidationError
 from django.db.models.fields.json import KeyTransform
+from app.models import StatusHistory
 
 MAX_DEPTH = 2  # how deep to follow related models
 
@@ -291,6 +292,7 @@ def build_condition(model, item):
     return condition
 
 
+
 class GenericAdvancedSearchFilter(BaseFilterBackend):
 
     max_filters = 30
@@ -312,7 +314,6 @@ class GenericAdvancedSearchFilter(BaseFilterBackend):
             })
 
         if isinstance(payload, list):
-            # Backward compatibility: accept a list of filters.
             filters = payload
             join = str(
                 request.query_params.get("join", "AND")
@@ -352,17 +353,84 @@ class GenericAdvancedSearchFilter(BaseFilterBackend):
         if not filters:
             return queryset
 
+        # Separate status-history filters from regular filters.
+        history_filters = [
+            item for item in filters
+            if isinstance(item, dict)
+            and isinstance(item.get("field"), str)
+            and item["field"].startswith("status_history__")
+        ]
+
+        regular_filters = [
+            item for item in filters
+            if item not in history_filters
+        ]
+
         combined_q = Q()
 
-        for index, item in enumerate(filters):
-            condition = build_condition(queryset.model, item)
+        if join == "AND":
+            # All status-history filters must match the SAME history row.
+            if history_filters:
+                history_q = Q()
 
-            if index == 0:
-                combined_q = condition
-            elif join == "AND":
-                combined_q &= condition
-            else:
-                combined_q |= condition
+                for index, item in enumerate(history_filters):
+                    history_item = {
+                        **item,
+                        "field": item["field"].split("__", 1)[1],
+                    }
+
+                    condition = build_condition(
+                        StatusHistory, history_item
+                    )
+
+                    if index == 0:
+                        history_q = condition
+                    else:
+                        history_q &= condition
+
+                history_exists = Exists(
+                    StatusHistory.objects.filter(
+                        entry_id=OuterRef("pk")
+                    ).filter(history_q)
+                )
+
+                combined_q &= Q(history_exists)
+
+            # Preserve existing regular-field search behavior.
+            for item in regular_filters:
+                combined_q &= build_condition(
+                    queryset.model, item
+                )
+
+        else:
+            # Preserve OR behavior across individual filters.
+            for item in filters:
+                if (
+                    isinstance(item, dict)
+                    and isinstance(item.get("field"), str)
+                    and item["field"].startswith("status_history__")
+                ):
+                    history_item = {
+                        **item,
+                        "field": item["field"].split("__", 1)[1],
+                    }
+
+                    condition = build_condition(
+                        StatusHistory, history_item
+                    )
+
+                    history_exists = Exists(
+                        StatusHistory.objects.filter(
+                            entry_id=OuterRef("pk")
+                        ).filter(condition)
+                    )
+
+                    combined_q |= Q(history_exists)
+
+                else:
+                    combined_q |= build_condition(
+                        queryset.model, item
+                    )
 
         return queryset.filter(combined_q).distinct()
- 
+
