@@ -1331,15 +1331,22 @@ class SampleFormSubmitView(APIView):
         all_entries = []
 
         for _ in range(repetition):
+            is_oracle_sample = request.data.get("is_oracle_sample", False)
+
+            if isinstance(is_oracle_sample, str):
+                is_oracle_sample = is_oracle_sample.strip().lower() in (
+                    "true", "1", "yes"
+                )
 
             entry = models.DynamicFormEntry.objects.create(
                 form=sample_form,
                 data={},
-                logged_by=request.user
+                logged_by=request.user,
+                is_oracle_sample=is_oracle_sample
             )
 
             clean_data = {"form_id": sample_form.id}
-            auto_analysis_ids = set()   # 🔹 product based analyses
+            auto_analysis_ids = set() 
             product_id = None
 
             # ----------------------------------
@@ -1425,7 +1432,8 @@ class SampleFormSubmitView(APIView):
 
             all_entries.append({
                 "entry_id": entry.id,
-                "data": entry.data
+                "data": entry.data,
+                "is_oracle_sample": entry.is_oracle_sample
             })
 
         # ----------------------------------
@@ -1715,7 +1723,6 @@ class DynamicSampleFormEntryViewSet(viewsets.ModelViewSet):
                 )
 
                 for template in report_templates:
-
                     # Avoid duplicate reports
                     exists = models.GeneratedReport.objects.filter(
                         sample=entry,
@@ -1733,18 +1740,22 @@ class DynamicSampleFormEntryViewSet(viewsets.ModelViewSet):
                             f"template '{template.name}': {e}"
                         )
 
-                        # -----------------------------
-                        # NORMAL STATUS
-                        # -----------------------------
-                        if new_status in PASSWORD_REQUIRED_STATUSES:
-                            update_status_with_history(entry, new_status, user, reason=reason)
-                        else:
-                            update_status_with_history(entry, new_status, user)
+            # -----------------------------
+            # NORMAL STATUS UPDATE
+            # -----------------------------
+            if new_status in PASSWORD_REQUIRED_STATUSES:
+                update_status_with_history(
+                    entry, new_status, user, reason=reason
+                )
+            else:
+                update_status_with_history(entry, new_status, user)
 
-                    return Response({
-                        "message": f"Status updated to {new_status}",
-                        "updated_ids": ids
-                    })
+        # IMPORTANT: Return response AFTER processing all entries
+        return Response({
+            "message": f"Status updated to {new_status}",
+            "updated_ids": list(entries.values_list("id", flat=True))
+        }, status=200)
+
     
     @action(detail=False, methods=["get"], url_path="stats")
     def get_stats(self, request):
@@ -7295,3 +7306,273 @@ class MarkNotificationReadView(APIView):
             },
             status=status.HTTP_200_OK
         )
+
+
+
+
+from urllib.parse import urlparse
+class OracleLotStatusUpdateView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        lot_number = str(
+            request.data.get("lot_number", "")
+        ).strip()
+
+        requested_status = str(
+            request.data.get("status", "")
+        ).strip().lower()
+
+        # 1. Validate request
+        if not lot_number:
+            return Response(
+                {"error": "lot_number is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if requested_status not in ("release", "rejected"):
+            return Response(
+                {
+                    "error": (
+                        "Status must be either "
+                        "'release' or 'rejected'."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        entries = models.DynamicFormEntry.objects.filter(
+            is_oracle_sample=True
+        ).only(
+            "id",
+            "data",
+            "status",
+            "is_oracle_sample",
+        )
+
+        entry = next(
+            (
+                item
+                for item in entries.iterator()
+                if str(
+                    (item.data or {}).get("Batch Number", "")
+                ).strip() == lot_number
+            ),
+            None,
+        )
+
+        if entry is None:
+            return Response(
+                {
+                    "error": (
+                        "No Oracle sample found for this lot number."
+                    ),
+                    "lot_number": lot_number,
+                },
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        if entry.status != requested_status:
+            return Response(
+                {
+                    "error": (
+                        "Sample status must match the requested "
+                        "status before updating Oracle."
+                    ),
+                    "current_status": entry.status,
+                    "requested_status": requested_status,
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        oracle_config = settings.ORACLE_FSCM_CONFIG
+
+        base_url = oracle_config["BASE_URL"].rstrip("/")
+        username = oracle_config["USER"]
+        password = oracle_config["PASSWORD"]
+
+        oracle_status_map = {
+            "release": getattr(
+                settings,
+                "ORACLE_RELEASE_STATUS",
+                "QC Released-Blend",
+            ),
+            "rejected": getattr(
+                settings,
+                "ORACLE_REJECTED_STATUS",
+                "",
+            ),
+        }
+
+        oracle_status = oracle_status_map[requested_status]
+
+        if not oracle_status:
+            return Response(
+                {
+                    "error": (
+                        "Oracle rejected StatusCode is not configured."
+                    )
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        # 5. Fetch lot details from Oracle
+        lookup_url = (
+            f"{base_url}/fscmRestApi/resources/11.13.18.05/"
+            "inventoryItemLots"
+        )
+
+        params = {
+            "q": f"LotNumber={lot_number}",
+            "fields": (
+                "OrganizationCode,InventoryItemId,ItemNumber,"
+                "ItemDescription,LotNumber,ActiveLot,StatusCode,"
+                "OriginationDate,ExpirationDate"
+            ),
+        }
+
+        try:
+            oracle_response = requests.get(
+                lookup_url,
+                params=params,
+                auth=(username, password),
+                headers={"Accept": "application/json"},
+                timeout=30,
+            )
+            oracle_response.raise_for_status()
+
+            lot_data = oracle_response.json()
+            items = lot_data.get("items", [])
+
+            matching_items = [
+                item
+                for item in items
+                if str(item.get("LotNumber", "")).strip()
+                == lot_number
+            ]
+
+            if not matching_items:
+                return Response(
+                    {
+                        "error": "Lot not found in Oracle.",
+                        "lot_number": lot_number,
+                    },
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+            # This implementation assumes one matching organization.
+            if len(matching_items) > 1:
+                return Response(
+                    {
+                        "error": (
+                            "Multiple Oracle lots matched this lot "
+                            "number. Organization selection is required."
+                        ),
+                        "lot_number": lot_number,
+                        "organizations": [
+                            item.get("OrganizationCode")
+                            for item in matching_items
+                        ],
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            lot = matching_items[0]
+
+            # 6. Use the first link from the matching lot
+            links = lot.get("links", [])
+
+            if not links or not links[0].get("href"):
+                return Response(
+                    {
+                        "error": (
+                            "Oracle lot response does not contain "
+                            "a usable first link."
+                        )
+                    },
+                    status=status.HTTP_502_BAD_GATEWAY,
+                )
+
+            patch_url = links[0]["href"]
+
+            # Validate URL before sending credentials
+            parsed_base = urlparse(base_url)
+            parsed_patch = urlparse(patch_url)
+
+            if (
+                parsed_patch.scheme != "https"
+                or parsed_patch.netloc != parsed_base.netloc
+            ):
+                return Response(
+                    {
+                        "error": (
+                            "Oracle returned an unexpected PATCH URL."
+                        )
+                    },
+                    status=status.HTTP_502_BAD_GATEWAY,
+                )
+
+            # 7. PATCH lot status in Oracle
+            payload = {
+                "OrganizationCode": lot.get("OrganizationCode"),
+                "LotNumber": lot_number,
+                "StatusCode": oracle_status,
+            }
+
+            patch_response = requests.patch(
+                patch_url,
+                json=payload,
+                auth=(username, password),
+                headers={
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                },
+                timeout=30,
+            )
+            patch_response.raise_for_status()
+
+            try:
+                oracle_result = patch_response.json()
+            except ValueError:
+                oracle_result = {
+                    "message": patch_response.text
+                }
+
+            # 8. Return API response
+            return Response(
+                {
+                    "message": (
+                        "Oracle lot status updated successfully."
+                    ),
+                    "entry_id": entry.id,
+                    "lot_number": lot_number,
+                    "is_oracle_sample": entry.is_oracle_sample,
+                    "sample_status": entry.status,
+                    "oracle_status": oracle_status,
+                    "organization_code": lot.get(
+                        "OrganizationCode"
+                    ),
+                    "oracle_response": oracle_result,
+                },
+                status=status.HTTP_200_OK,
+            )
+
+        except requests.RequestException:
+            return Response(
+                {
+                    "error": "Oracle API request failed.",
+                    "lot_number": lot_number,
+                },
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        except (ValueError, KeyError, TypeError):
+            return Response(
+                {
+                    "error": (
+                        "Invalid Oracle response or configuration."
+                    )
+                },
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+

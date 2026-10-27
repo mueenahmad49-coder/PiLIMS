@@ -817,6 +817,7 @@ class DynamicFormEntry(BaseModel):
         choices=DISPOSAL_CHOICES,
         default="not_disposed",
     )
+    is_oracle_sample = models.BooleanField(default=False)
 
 
     def save(self, *args, **kwargs):
