@@ -1573,7 +1573,8 @@ class DynamicFormEntrySerializer(serializers.ModelSerializer):
         model = models.DynamicFormEntry
         fields = [
             "id", "sample_text_id","parent_sample_text_id", "is_followup","comment","form_name", "form_id", "data",
-            "status", "analyses_data", "analyst_id", "analyst_name", "created_at", "logged_by", "logged_by_name", "retaining_sample_location", "reports", "disposal"
+            "status", "analyses_data", "analyst_id", "analyst_name", "created_at", "logged_by", "logged_by_name", "retaining_sample_location", "reports", "disposal",
+            "atr_number"
         ]
 
     def get_parent_sample_text_id(self, obj):
@@ -2945,10 +2946,10 @@ class AddCommentSerializer(serializers.Serializer):
 class GeneratedReportSerializer(serializers.ModelSerializer):
     sample_id = serializers.IntegerField(source="sample.id", read_only=True)
     sample_text_id = serializers.CharField(source="sample.sample_text_id", read_only=True)
+    atr_number = serializers.CharField(source="sample.atr_number", read_only=True)
+
     template_id = serializers.IntegerField(source="template.id", read_only=True)
     template_name = serializers.CharField(source="template.name", read_only=True)
-    # created_at = serializers.DateTimeField(format="%d-%m-%Y", read_only=True)
-
     pdf_url = serializers.SerializerMethodField()
 
     class Meta:
@@ -2957,6 +2958,7 @@ class GeneratedReportSerializer(serializers.ModelSerializer):
             "id",
             "sample_id",
             "sample_text_id",
+            "atr_number",
             "template_id",
             "template_name",
             "pdf_url",
@@ -2966,6 +2968,7 @@ class GeneratedReportSerializer(serializers.ModelSerializer):
             "id",
             "sample_id",
             "sample_text_id",
+            "atr_number",
             "template_id",
             "template_name",
             "created_at",
@@ -2981,7 +2984,8 @@ class GeneratedReportSerializer(serializers.ModelSerializer):
             return request.build_absolute_uri(obj.pdf_url)
 
         return obj.pdf_url
-    
+
+
 class InvestigationSerializer(serializers.ModelSerializer):
     rejected_at = serializers.DateTimeField(
         format="%d-%m-%Y"

@@ -3542,6 +3542,11 @@ class AnalysisResultSubmitView(TrackUserMixin, APIView):
 
         final_status = update_entry_status(entry)
         if final_status == "completed":
+
+            if not entry.atr_number:
+                entry.atr_number = f"ATR-{entry.id}"
+                entry.save(update_fields=["atr_number"])
+
             create_sample_completed_notification(entry)
 
         # ---------------------------
@@ -3566,7 +3571,8 @@ class AnalysisResultSubmitView(TrackUserMixin, APIView):
             "status": final_status,
             "comment": entry.comment,
             "results": serializer.data,
-            "analysis_status": analysis_status_list
+            "analysis_status": analysis_status_list,
+            "atr_number": entry.atr_number,
         }
         if all_errors:
             response["errors"] = all_errors

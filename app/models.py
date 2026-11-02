@@ -818,6 +818,7 @@ class DynamicFormEntry(BaseModel):
         default="not_disposed",
     )
     is_oracle_sample = models.BooleanField(default=False)
+    atr_number = models.CharField(max_length=50, null=True, blank=True, db_index=True)
 
 
     def save(self, *args, **kwargs):

@@ -1238,4 +1238,9 @@ def execute_query(sql_query, params):
 
     return rows
 
+def generate_atr_number(entry):
+    if not entry.atr_number:
+        entry.atr_number = f"ATR-{entry.id}"
+        entry.save(update_fields=["atr_number"])
 
+    return entry.atr_number
