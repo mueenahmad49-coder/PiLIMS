@@ -1477,7 +1477,7 @@ class DynamicSampleFormEntryViewSet(viewsets.ModelViewSet):
         ).distinct().order_by("-created_at")
 
     
-    @action(detail=False, methods=["post"], url_path="update-disposal")
+    @action(detail=False, methods=["post"], url_path="update-disposal", permission_classes=[IsAuthenticated, HasModulePermission])
     def update_disposal(self, request):
         ids = request.data.get("ids", [])
         disposal = request.data.get("disposal")
@@ -1543,9 +1543,134 @@ class DynamicSampleFormEntryViewSet(viewsets.ModelViewSet):
             status=status.HTTP_200_OK
         )
 
+
     # -----------------------------
     # Update Status Endpoint
     # -----------------------------
+
+    def update_oracle_lot_status(self, entry, new_status):
+        config = settings.ORACLE_FSCM_CONFIG
+
+        base_url = config["BASE_URL"].rstrip("/")
+        auth = (config["USER"], config["PASSWORD"])
+
+        batch_number = (entry.data or {}).get("Batch Number")
+
+        if not batch_number:
+            raise ValueError(
+                f"Batch Number not found for entry {entry.id}"
+            )
+
+        # Product type from DynamicFormEntry JSON
+        product_type = (entry.data or {}).get("Product Type", "")
+
+        status_mapping = {
+            "rejected": "QC Reject",
+            "hold": "QC Hold",
+            "release": {
+                "FINISHED_GOODS": "QC Released-FG",
+                "RAW_MATERIALS": "QC Released-RM & PM",
+                "PACKAGING_MATERIALS": "QC Released-RM & PM",
+                "BLEND": "QC Released-Blend",
+            },
+            "unhold": {
+                "FINISHED_GOODS": "Qurantine-FG",
+                "RAW_MATERIALS": "Qurantine-RM & PM",
+                "PACKAGING_MATERIALS": "Qurantine-RM & PM",
+                "BLEND": "Qurantine-Blend",
+            }
+        }
+
+        if new_status in ["release", "unhold"]:
+            oracle_status = status_mapping[new_status].get(product_type)
+
+            if not oracle_status:
+                raise ValueError(
+                    f"Unsupported product type '{product_type}' "
+                    f"for status '{new_status}' on entry {entry.id}"
+                )
+        else:
+            oracle_status = status_mapping[new_status]
+
+        # ---------------------------------
+        # FIRST API: GET LOT DETAILS
+        # ---------------------------------
+        get_url = (
+            f"{base_url}/fscmRestApi/resources/11.13.18.05/"
+            "inventoryItemLots"
+        )
+
+        params = {
+            "q": f"LotNumber={batch_number}",
+            "fields": (
+                "OrganizationCode,InventoryItemId,ItemNumber,"
+                "ItemDescription,LotNumber,ActiveLot,StatusCode,"
+                "OriginationDate,ExpirationDate"
+            )
+        }
+
+        response = requests.get(
+            get_url,
+            params=params,
+            auth=auth,
+            headers={"Accept": "application/json"},
+            timeout=30
+        )
+
+        response.raise_for_status()
+
+        items = response.json().get("items", [])
+
+        if not items:
+            raise ValueError(
+                f"Oracle lot not found for Batch Number: {batch_number}"
+            )
+
+        # ---------------------------------
+        # SECOND API: PATCH EACH LOT
+        # ---------------------------------
+        for item in items:
+            self_link = next(
+                (
+                    link.get("href")
+                    for link in item.get("links", [])
+                    if link.get("rel") == "self"
+                ),
+                None
+            )
+
+            if not self_link:
+                raise ValueError(
+                    f"Oracle self link not found for lot {batch_number}"
+                )
+
+            payload = {
+                "OrganizationCode": item["OrganizationCode"],
+                "StatusCode": oracle_status,
+                "LotNumber": item["LotNumber"]
+            }
+
+            print("[ORACLE PATCH PAYLOAD]", payload)
+
+            patch_response = requests.patch(
+                self_link,
+                json=payload,
+                auth=auth,
+                headers={
+                    "Accept": "application/json",
+                    "Content-Type": "application/json"
+                },
+                timeout=30
+            )
+
+            if not patch_response.ok:
+                print("[ORACLE PATCH ERROR]", patch_response.text)
+
+            patch_response.raise_for_status()
+
+        return True
+
+
     @action(detail=False, methods=["post"])
     def update_status(self, request):
         new_status = request.data.get("status")
@@ -1555,12 +1680,22 @@ class DynamicSampleFormEntryViewSet(viewsets.ModelViewSet):
         password = request.data.get("password")
 
         if not new_status or not ids:
-            return Response({"error": "status and ids are required"}, status=400)
+            return Response(
+                {"error": "status and ids are required"},
+                status=400
+            )
 
         # -----------------------------
         # Require password & reason
         # -----------------------------
-        PASSWORD_REQUIRED_STATUSES = ["received", "hold", "unhold", "release", "rejected", "reactivate",]
+        PASSWORD_REQUIRED_STATUSES = [
+            "received", "hold", "unhold",
+            "release", "rejected", "reactivate"
+        ]
+
+        ORACLE_STATUSES = [
+            "rejected", "release", "hold", "unhold"
+        ]
 
         if new_status in PASSWORD_REQUIRED_STATUSES:
             if not reason or not password:
@@ -1570,7 +1705,11 @@ class DynamicSampleFormEntryViewSet(viewsets.ModelViewSet):
                 )
 
             if not request.user.check_password(password):
-                return Response({"error": "Incorrect password"}, status=403)
+                return Response(
+                    {"error": "Incorrect password"},
+                    status=403
+                )
+
         # -----------------------------
         # Permission mapping
         # -----------------------------
@@ -1591,61 +1730,102 @@ class DynamicSampleFormEntryViewSet(viewsets.ModelViewSet):
 
         if required_permission:
             has_permission = False
+
             for role in request.user.roles.all():
-                if role.permissions.filter(module=module_name, action=required_permission).exists():
+                if role.permissions.filter(
+                    module=module_name,
+                    action=required_permission
+                ).exists():
                     has_permission = True
                     break
+
             if not has_permission and not request.user.is_superuser:
                 return Response(
-                    {"error": f"You do not have permission to set status '{new_status}'."},
+                    {
+                        "error": (
+                            f"You do not have permission to set "
+                            f"status '{new_status}'."
+                        )
+                    },
                     status=403
                 )
 
+        # -----------------------------
+        # Validate status
+        # -----------------------------
         valid_statuses = dict(models.DynamicFormEntry.STATUS_CHOICES)
-        if new_status not in valid_statuses and new_status not in ["unhold", "assign_analyst"]:
-            return Response({"error": "Invalid status"}, status=400)
 
-        entries = models.DynamicFormEntry.objects.filter(id__in=ids)
+        if new_status not in valid_statuses and new_status not in [
+            "unhold", "assign_analyst"
+        ]:
+            return Response(
+                {"error": "Invalid status"},
+                status=400
+            )
+
+        entries = list(
+            models.DynamicFormEntry.objects.filter(id__in=ids)
+        )
+
+        if not entries:
+            return Response(
+                {"error": "No entries found"},
+                status=404
+            )
+
         user = request.user
 
         # -----------------------------
         # Assign analyst
         # -----------------------------
         if new_status == "assign_analyst":
+
             if not analyst_id:
-                return Response({"error": "analyst_id is required"}, status=400)
+                return Response(
+                    {"error": "analyst_id is required"},
+                    status=400
+                )
 
             try:
                 analyst = models.User.objects.get(id=analyst_id)
             except models.User.DoesNotExist:
-                return Response({"error": "Analyst not found"}, status=404)
+                return Response(
+                    {"error": "Analyst not found"},
+                    status=404
+                )
 
             for entry in entries:
                 if entry.status != "received":
-                    return Response({
-                        "error": f"Entry {entry.id} must be 'received' first."
-                    }, status=400)
+                    return Response(
+                        {
+                            "error": (
+                                f"Entry {entry.id} must be "
+                                "'received' first."
+                            )
+                        },
+                        status=400
+                    )
 
-            entries.update(analyst=analyst)
+            models.DynamicFormEntry.objects.filter(
+                id__in=[entry.id for entry in entries]
+            ).update(analyst=analyst)
 
             return Response({
-                "message": f"Analyst assigned",
-                "updated_ids": ids
+                "message": "Analyst assigned",
+                "updated_ids": [entry.id for entry in entries]
             })
 
         # -----------------------------
-        # STATUS UPDATES
+        # VALIDATE ALL ENTRIES FIRST
         # -----------------------------
         for entry in entries:
 
-            # -----------------------------
-            # Release / Rejected validation
-            # -----------------------------
             if new_status in ["release", "rejected"]:
                 allow = False
 
                 if entry.status == "completed":
                     allow = True
+
                 elif entry.status == "hold":
                     last_status = (
                         models.StatusHistory.objects
@@ -1653,43 +1833,103 @@ class DynamicSampleFormEntryViewSet(viewsets.ModelViewSet):
                         .order_by("-id")
                         .first()
                     )
-                    previous_status = last_status.old_status if last_status else None
+
+                    previous_status = (
+                        last_status.old_status if last_status else None
+                    )
+
                     if previous_status == "completed":
                         allow = True
 
                 if not allow:
-                    return Response({
-                        "error": f"Entry {entry.id} must be completed before {new_status}"
-                    }, status=400)
+                    return Response(
+                        {
+                            "error": (
+                                f"Entry {entry.id} must be completed "
+                                f"before {new_status}"
+                            )
+                        },
+                        status=400
+                    )
+
+            if new_status == "hold" and entry.status == "hold":
+                return Response(
+                    {"error": f"Entry {entry.id} already on hold"},
+                    status=400
+                )
+
+            if new_status == "unhold" and entry.status != "hold":
+                return Response(
+                    {"error": f"Entry {entry.id} is not on hold"},
+                    status=400
+                )
+
+            if new_status == "reactivate":
+                if entry.status not in ["release", "rejected"]:
+                    return Response(
+                        {
+                            "error": (
+                                f"Entry {entry.id} must be "
+                                "released/rejected first"
+                            )
+                        },
+                        status=400
+                    )
+
+        # -----------------------------
+        # ORACLE THIRD-PARTY UPDATE
+        # NON-BLOCKING
+        # -----------------------------
+        if new_status in ORACLE_STATUSES:
+
+            for entry in entries:
+                try:
+                    self.update_oracle_lot_status(entry, new_status)
+
+                    print(
+                        f"[ORACLE SUCCESS] Entry {entry.id}: "
+                        f"Status '{new_status}' updated successfully."
+                    )
+
+                except Exception as e:
+                    print(
+                        f"[ORACLE ERROR] Entry {entry.id}: "
+                        f"Oracle update failed. "
+                        f"Local status will still be updated. "
+                        f"Error: {str(e)}"
+                    )
+
+        # -----------------------------
+        # STATUS UPDATES
+        # -----------------------------
+        for entry in entries:
 
             # -----------------------------
             # HOLD
             # -----------------------------
             if new_status == "hold":
-                if entry.status == "hold":
-                    return Response({"error": f"Entry {entry.id} already on hold"}, status=400)
 
-                update_status_with_history(entry, "hold", user, reason=reason)
+                update_status_with_history(
+                    entry, "hold", user, reason=reason
+                )
+
                 continue
 
             # -----------------------------
             # REACTIVATE
             # -----------------------------
             if new_status == "reactivate":
-                if entry.status not in ["release", "rejected"]:
-                    return Response({
-                        "error": f"Entry {entry.id} must be released/rejected first"
-                    }, status=400)
 
-                update_status_with_history(entry, "in_progress", user, reason=reason)
+                update_status_with_history(
+                    entry, "in_progress", user, reason=reason
+                )
+
                 continue
 
             # -----------------------------
             # UNHOLD
             # -----------------------------
             if new_status == "unhold":
-                if entry.status != "hold":
-                    return Response({"error": f"Entry {entry.id} is not on hold"}, status=400)
 
                 last_status = (
                     models.StatusHistory.objects
@@ -1697,13 +1937,22 @@ class DynamicSampleFormEntryViewSet(viewsets.ModelViewSet):
                     .order_by("-id")
                     .first()
                 )
-                restored_status = last_status.old_status if last_status else "in_progress"
 
-                update_status_with_history(entry, restored_status, user, reason=reason)
+                restored_status = (
+                    last_status.old_status if last_status else "in_progress"
+                )
+
+                update_status_with_history(
+                    entry,
+                    restored_status,
+                    user,
+                    reason=reason
+                )
+
                 continue
 
             # -----------------------------
-            # RELEASE / REJECTED
+            # RELEASE / REPORT GENERATION
             # -----------------------------
             if new_status == "release":
 
@@ -1711,7 +1960,6 @@ class DynamicSampleFormEntryViewSet(viewsets.ModelViewSet):
                     name__in=["COA New", "ATR for FG & BLEND"]
                 )
 
-                # Generate ATR first, then COA
                 template_order = {
                     "ATR for FG & BLEND": 1,
                     "COA New": 2,
@@ -1719,11 +1967,13 @@ class DynamicSampleFormEntryViewSet(viewsets.ModelViewSet):
 
                 report_templates = sorted(
                     report_templates,
-                    key=lambda template: template_order.get(template.name, 99)
+                    key=lambda template: template_order.get(
+                        template.name, 99
+                    )
                 )
 
                 for template in report_templates:
-                    # Avoid duplicate reports
+
                     exists = models.GeneratedReport.objects.filter(
                         sample=entry,
                         template=template
@@ -1733,7 +1983,12 @@ class DynamicSampleFormEntryViewSet(viewsets.ModelViewSet):
                         continue
 
                     try:
-                        generate_report(template.id, entry.id, request)
+                        generate_report(
+                            template.id,
+                            entry.id,
+                            request
+                        )
+
                     except Exception as e:
                         print(
                             f"Report generation failed for entry {entry.id}, "
@@ -1745,16 +2000,28 @@ class DynamicSampleFormEntryViewSet(viewsets.ModelViewSet):
             # -----------------------------
             if new_status in PASSWORD_REQUIRED_STATUSES:
                 update_status_with_history(
-                    entry, new_status, user, reason=reason
+                    entry,
+                    new_status,
+                    user,
+                    reason=reason
                 )
             else:
-                update_status_with_history(entry, new_status, user)
+                update_status_with_history(
+                    entry,
+                    new_status,
+                    user
+                )
 
-        # IMPORTANT: Return response AFTER processing all entries
-        return Response({
-            "message": f"Status updated to {new_status}",
-            "updated_ids": list(entries.values_list("id", flat=True))
-        }, status=200)
+        # -----------------------------
+        # FINAL RESPONSE
+        # -----------------------------
+        return Response(
+            {
+                "message": f"Status updated to {new_status}",
+                "updated_ids": [entry.id for entry in entries]
+            },
+            status=200
+        )
 
     
     @action(detail=False, methods=["get"], url_path="stats")
@@ -7308,271 +7575,4 @@ class MarkNotificationReadView(APIView):
         )
 
 
-
-
-from urllib.parse import urlparse
-class OracleLotStatusUpdateView(APIView):
-    permission_classes = [IsAuthenticated]
-
-    def post(self, request):
-        lot_number = str(
-            request.data.get("lot_number", "")
-        ).strip()
-
-        requested_status = str(
-            request.data.get("status", "")
-        ).strip().lower()
-
-        # 1. Validate request
-        if not lot_number:
-            return Response(
-                {"error": "lot_number is required."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        if requested_status not in ("release", "rejected"):
-            return Response(
-                {
-                    "error": (
-                        "Status must be either "
-                        "'release' or 'rejected'."
-                    )
-                },
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        entries = models.DynamicFormEntry.objects.filter(
-            is_oracle_sample=True
-        ).only(
-            "id",
-            "data",
-            "status",
-            "is_oracle_sample",
-        )
-
-        entry = next(
-            (
-                item
-                for item in entries.iterator()
-                if str(
-                    (item.data or {}).get("Batch Number", "")
-                ).strip() == lot_number
-            ),
-            None,
-        )
-
-        if entry is None:
-            return Response(
-                {
-                    "error": (
-                        "No Oracle sample found for this lot number."
-                    ),
-                    "lot_number": lot_number,
-                },
-                status=status.HTTP_404_NOT_FOUND,
-            )
-
-        if entry.status != requested_status:
-            return Response(
-                {
-                    "error": (
-                        "Sample status must match the requested "
-                        "status before updating Oracle."
-                    ),
-                    "current_status": entry.status,
-                    "requested_status": requested_status,
-                },
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        oracle_config = settings.ORACLE_FSCM_CONFIG
-
-        base_url = oracle_config["BASE_URL"].rstrip("/")
-        username = oracle_config["USER"]
-        password = oracle_config["PASSWORD"]
-
-        oracle_status_map = {
-            "release": getattr(
-                settings,
-                "ORACLE_RELEASE_STATUS",
-                "QC Released-Blend",
-            ),
-            "rejected": getattr(
-                settings,
-                "ORACLE_REJECTED_STATUS",
-                "",
-            ),
-        }
-
-        oracle_status = oracle_status_map[requested_status]
-
-        if not oracle_status:
-            return Response(
-                {
-                    "error": (
-                        "Oracle rejected StatusCode is not configured."
-                    )
-                },
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            )
-
-        # 5. Fetch lot details from Oracle
-        lookup_url = (
-            f"{base_url}/fscmRestApi/resources/11.13.18.05/"
-            "inventoryItemLots"
-        )
-
-        params = {
-            "q": f"LotNumber={lot_number}",
-            "fields": (
-                "OrganizationCode,InventoryItemId,ItemNumber,"
-                "ItemDescription,LotNumber,ActiveLot,StatusCode,"
-                "OriginationDate,ExpirationDate"
-            ),
-        }
-
-        try:
-            oracle_response = requests.get(
-                lookup_url,
-                params=params,
-                auth=(username, password),
-                headers={"Accept": "application/json"},
-                timeout=30,
-            )
-            oracle_response.raise_for_status()
-
-            lot_data = oracle_response.json()
-            items = lot_data.get("items", [])
-
-            matching_items = [
-                item
-                for item in items
-                if str(item.get("LotNumber", "")).strip()
-                == lot_number
-            ]
-
-            if not matching_items:
-                return Response(
-                    {
-                        "error": "Lot not found in Oracle.",
-                        "lot_number": lot_number,
-                    },
-                    status=status.HTTP_404_NOT_FOUND,
-                )
-
-            # This implementation assumes one matching organization.
-            if len(matching_items) > 1:
-                return Response(
-                    {
-                        "error": (
-                            "Multiple Oracle lots matched this lot "
-                            "number. Organization selection is required."
-                        ),
-                        "lot_number": lot_number,
-                        "organizations": [
-                            item.get("OrganizationCode")
-                            for item in matching_items
-                        ],
-                    },
-                    status=status.HTTP_409_CONFLICT,
-                )
-
-            lot = matching_items[0]
-
-            # 6. Use the first link from the matching lot
-            links = lot.get("links", [])
-
-            if not links or not links[0].get("href"):
-                return Response(
-                    {
-                        "error": (
-                            "Oracle lot response does not contain "
-                            "a usable first link."
-                        )
-                    },
-                    status=status.HTTP_502_BAD_GATEWAY,
-                )
-
-            patch_url = links[0]["href"]
-
-            # Validate URL before sending credentials
-            parsed_base = urlparse(base_url)
-            parsed_patch = urlparse(patch_url)
-
-            if (
-                parsed_patch.scheme != "https"
-                or parsed_patch.netloc != parsed_base.netloc
-            ):
-                return Response(
-                    {
-                        "error": (
-                            "Oracle returned an unexpected PATCH URL."
-                        )
-                    },
-                    status=status.HTTP_502_BAD_GATEWAY,
-                )
-
-            # 7. PATCH lot status in Oracle
-            payload = {
-                "OrganizationCode": lot.get("OrganizationCode"),
-                "LotNumber": lot_number,
-                "StatusCode": oracle_status,
-            }
-
-            patch_response = requests.patch(
-                patch_url,
-                json=payload,
-                auth=(username, password),
-                headers={
-                    "Accept": "application/json",
-                    "Content-Type": "application/json",
-                },
-                timeout=30,
-            )
-            patch_response.raise_for_status()
-
-            try:
-                oracle_result = patch_response.json()
-            except ValueError:
-                oracle_result = {
-                    "message": patch_response.text
-                }
-
-            # 8. Return API response
-            return Response(
-                {
-                    "message": (
-                        "Oracle lot status updated successfully."
-                    ),
-                    "entry_id": entry.id,
-                    "lot_number": lot_number,
-                    "is_oracle_sample": entry.is_oracle_sample,
-                    "sample_status": entry.status,
-                    "oracle_status": oracle_status,
-                    "organization_code": lot.get(
-                        "OrganizationCode"
-                    ),
-                    "oracle_response": oracle_result,
-                },
-                status=status.HTTP_200_OK,
-            )
-
-        except requests.RequestException:
-            return Response(
-                {
-                    "error": "Oracle API request failed.",
-                    "lot_number": lot_number,
-                },
-                status=status.HTTP_502_BAD_GATEWAY,
-            )
-
-        except (ValueError, KeyError, TypeError):
-            return Response(
-                {
-                    "error": (
-                        "Invalid Oracle response or configuration."
-                    )
-                },
-                status=status.HTTP_502_BAD_GATEWAY,
-            )
 

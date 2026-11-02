@@ -39,6 +39,7 @@ class HasModulePermission(BasePermission):
         "reactivate": "reactivate",
         "assign_analyst": "result_entry",
         "generate_followup_sample": "create",
+        "update_disposal": "disposal",
         
     }
 
@@ -105,6 +106,7 @@ class HasModulePermission(BasePermission):
             "consume": "consume_stock",
             "stocks": "view", 
             "approve": "update",
+            "update_disposal": "disposal",
         }
 
         action = getattr(view, "action", None)

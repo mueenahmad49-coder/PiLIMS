@@ -113,5 +113,4 @@ urlpatterns = [
     path("component-result-documents/<int:document_id>/",views.ComponentResultDocumentDeleteView.as_view(),name="component-result-document-delete",),
     path("notifications/", views.NotificationListView.as_view(), name="notification-list",),
     path("notifications/<int:notification_id>/read/", views.MarkNotificationReadView.as_view(), name="mark-notification-read",),
-    path("oracle/lot-status-update/", views.OracleLotStatusUpdateView.as_view(),name="oracle-lot-status-update",),
 ]

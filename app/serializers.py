@@ -2983,6 +2983,10 @@ class GeneratedReportSerializer(serializers.ModelSerializer):
         return obj.pdf_url
     
 class InvestigationSerializer(serializers.ModelSerializer):
+    rejected_at = serializers.DateTimeField(
+        format="%d-%m-%Y"
+        # read_only=True
+    )
     class Meta:
         model = models.Investigation
         fields = "__all__"
