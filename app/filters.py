@@ -1,6 +1,6 @@
 from rest_framework.filters import BaseFilterBackend
 from django.db.models import Q
-from app.models import Product, DynamicFormEntry
+from app.models import Product, DynamicFormEntry, GeneratedReport
 import json
 from django.core.exceptions import FieldDoesNotExist
 from django.db.models import Q, Exists, OuterRef
@@ -86,6 +86,10 @@ class GenericSearchFilter(BaseFilterBackend):
         if any(f.name == "created_at" for f in queryset.model._meta.get_fields()):
             q_objects |= get_created_at_search_q(search_term)
 
+        # ATR number search in GeneratedReport
+        if queryset.model == GeneratedReport:
+            q_objects |= Q(sample__atr_number__icontains=search_term)
+
         if queryset.model == DynamicFormEntry:
             product_ids = Product.objects.filter(
                 name__icontains=search_term
@@ -96,7 +100,7 @@ class GenericSearchFilter(BaseFilterBackend):
 
         return queryset.filter(q_objects).distinct()
 
-
+    
 OPERATOR_MAP = {
     "exact": "exact",
     "isequal": "exact",
