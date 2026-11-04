@@ -2580,6 +2580,7 @@ class ProductSerializer(serializers.ModelSerializer):
             "analyses_data",
             "product_type",
             "sample_quantity",
+            "shelf_life",
         ]
 
     def validate_name(self, value):

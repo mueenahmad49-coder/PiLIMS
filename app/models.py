@@ -619,6 +619,10 @@ class Product(BaseModel):
         null=True,
         blank=True
     )
+    shelf_life = models.TextField(
+        null=True,
+        blank=True
+    )
     def __str__(self):
         return self.name
 
