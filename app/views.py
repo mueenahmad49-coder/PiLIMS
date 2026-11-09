@@ -4320,7 +4320,7 @@ STATUS_CHOICES = [
 class AnalyticsAPIView(APIView):
     permission_classes = [IsAuthenticated, HasModulePermission]
 
-    required_permission_module = "app_dashboard"
+    required_permission_module = "app_dynamicformentry"
     required_permission_action = "analytics"
 
     def get(self, request, *args, **kwargs):

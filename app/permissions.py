@@ -43,6 +43,18 @@ class HasModulePermission(BasePermission):
         
     }
 
+    ANALYTICS_MODULES = [
+        "app_user",
+        "app_analysis",
+        "app_product",
+        "app_generatedreport",
+        "app_dynamicformentry",
+        "app_component",
+        "app_instrument",
+        "app_inventory",
+        "app_componentresult",
+    ]
+
     def has_permission(self, request, view):
 
         user = request.user
@@ -69,6 +81,14 @@ class HasModulePermission(BasePermission):
         required_action = getattr(view, "required_permission_action", None)
 
         if required_module and required_action:
+
+            # Analytics access
+            if required_action == "analytics":
+                return role.permissions.filter(
+                    module=required_module,
+                    action="analytics"
+                ).exists()
+
             return role.permissions.filter(
                 module=required_module,
                 action=required_action
@@ -92,6 +112,20 @@ class HasModulePermission(BasePermission):
 
         module_name = model._meta.db_table
 
+        action = getattr(view, "action", None)
+
+        if action == "add_nicotine":
+            return role.permissions.filter(
+                module="app_nicotineassayreport",
+                action="create"
+            ).exists()
+
+        if action in ["list", "retrieve"]:
+            return role.permissions.filter(
+                module="app_nicotineassayreport",
+                action="view"
+            ).exists()
+
         # 🔹 3. Map DRF action to CRUD
         action_map = {
             "create": "create",
@@ -102,6 +136,9 @@ class HasModulePermission(BasePermission):
             "destroy": "delete",
             "update_status": "update",
             "stats": "view",
+
+            "add_nicotine": "create",
+            "prep_type_choices": "view",
 
             "consume": "consume_stock",
             "stocks": "view", 
