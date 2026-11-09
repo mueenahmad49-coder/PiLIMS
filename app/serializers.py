@@ -1574,7 +1574,7 @@ class DynamicFormEntrySerializer(serializers.ModelSerializer):
         fields = [
             "id", "sample_text_id","parent_sample_text_id", "is_followup","comment","form_name", "form_id", "data",
             "status", "analyses_data", "analyst_id", "analyst_name", "created_at", "logged_by", "logged_by_name", "retaining_sample_location", "reports", "disposal",
-            "atr_number"
+            "atr_number", "is_oracle_sample"
         ]
 
     def get_parent_sample_text_id(self, obj):

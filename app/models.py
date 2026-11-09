@@ -1157,6 +1157,7 @@ PERMISSION_CHOICES = [
     ("approve", "Approve"),
     ("fetch_batch", "Fetch Batch"),
     ("analytics", "Analytics"),
+    ("disposal", "Disposal"),
 ]
 
 class Role(models.Model):
