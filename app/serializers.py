@@ -1599,35 +1599,36 @@ class DynamicFormEntrySerializer(serializers.ModelSerializer):
             return f"{obj.analyst.name}".strip()
         return None
     
+    
     def get_reports(self, obj):
         request = self.context.get("request")
 
-        last_release = (
-            obj.status_history
-            .filter(new_status="release")
-            .order_by("-updated_at")
-            .first()
-        )
-
-        if not last_release:
-            return []
-
-        latest_report = (
+        reports = (
             obj.generated_reports
-            .filter(created_at__gte=last_release.updated_at)
-            .order_by("-created_at")
-            .first()
+            .filter(
+                template__name__in=[
+                    "COA New",
+                    "ATR for FG & BLEND"
+                ]
+            )
+            .select_related("template")
+            .order_by("id")
         )
 
-        if not latest_report:
-            return []
+        return [
+            {
+                "id": report.id,
+                "template_name": report.template.name if report.template else None,
+                "pdf_url": (
+                    request.build_absolute_uri(report.pdf_url)
+                    if request and report.pdf_url
+                    else report.pdf_url
+                ),
+                "created_at": report.created_at
+            }
+            for report in reports
+        ]
 
-        return [{
-            "id": latest_report.id,
-            "template_name": latest_report.template.name if latest_report.template else None,
-            "pdf_url": request.build_absolute_uri(latest_report.pdf_url) if request else latest_report.pdf_url,
-            "created_at": latest_report.created_at
-        }]
     # -------------------------
     #   Create
     # -------------------------

@@ -234,6 +234,8 @@ def update_status_with_history(entry, new_status, user,reason=None):
 
 
 def generate_report(template_id, sample_id, request):
+    temp_path = None
+    pdf_path = None
     try:
         template_obj = models.QueryReportTemplate.objects.get(id=template_id)
         entry = models.DynamicFormEntry.objects.get(id=sample_id)
@@ -272,26 +274,68 @@ def generate_report(template_id, sample_id, request):
         }
 
         # Render HTML
-        jinja_template = JinjaTemplate(template_obj.jinja_html_content)
+
+        html_content = template_obj.jinja_html_content or ""
+        css_content = template_obj.css_content or ""
+
+        # Render Jinja HTML
+        jinja_template = JinjaTemplate(html_content)
         rendered_html = jinja_template.render(context_data)
 
+        # Report number
+        report_html = f"""
+        <div class="report-number">
+            Report No: {report.id}
+        </div>
+        """
+
+        # Check whether HTML already contains body
+        if "</body>" in rendered_html.lower():
+            import re
+            rendered_html = re.sub(
+                r"</body\s*>",
+                report_html + "</body>",
+                rendered_html,
+                count=1,
+                flags=re.IGNORECASE
+            )
+        else:
+            rendered_html += report_html
+
+        # Default CSS
         default_css = """
-            .report-number{
+            .report-number {
                 position: fixed;
                 top: 5px;
                 right: 5px;
                 font-size: 10px;
                 font-weight: bold;
             }
-            """
+        """
 
-        report_html = f"""
-            <div class="report-number">
-                Report No: {context_data["report_number"]}
-            </div>
-            """
+        # Combine separate CSS with default CSS
+        combined_css = f"""
+        {css_content}
 
-        rendered_html += report_html
+        {default_css}
+        """
+
+        # --------------------------------
+        # GENERATE PDF
+        # --------------------------------
+
+        html_document = HTML(
+            string=rendered_html,
+            base_url=request.build_absolute_uri("/")
+        )
+
+        html_document.write_pdf(
+            target=temp_path,
+            stylesheets=[
+                CSS(string=combined_css)
+            ] if combined_css.strip() else []
+        )
+
 
         # Generate PDF
         with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as temp_pdf:
@@ -318,13 +362,17 @@ def generate_report(template_id, sample_id, request):
         return pdf_url
 
     except Exception as e:
+        import traceback
         print(f"Report generation failed: {e}")
+        traceback.print_exc()
         return None
+
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.remove(temp_path)
 
 
 import csv
-
-
 IGNORE_COLUMNS = {
     "#",
     "Sample Set Id",
