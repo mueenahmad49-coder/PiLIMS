@@ -574,7 +574,7 @@ import random
 from django.utils import timezone
 
 def generate_inspection_id():
-    now = timezone.now().strftime('%Y%m%d%H%M%S')
+    now = timezone.now().strftime('%Y%m%d')
     random_digits = str(random.randint(10000, 99999))
     return f"IMS-{now}-{random_digits}"
 
@@ -650,6 +650,7 @@ def validate_sampling_levels(value):
             f"Invalid sampling level(s): {', '.join(invalid)}"
         )
     
+
 class IncomingMaterialSampleInspection(models.Model):
     CLARITY_CHOICES = [
         ('clear', 'Clear'),

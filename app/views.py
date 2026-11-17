@@ -2012,6 +2012,21 @@ class DynamicSampleFormEntryViewSet(viewsets.ModelViewSet, ExcelExportMixin):
                     user
                 )
 
+            # CREATE INVESTIGATION IF REJECTED
+            if new_status == "rejected":
+                try:
+                    investigation, created = models.Investigation.objects.get_or_create(
+                        sample_id=entry.id,
+                        defaults={
+                            "rejected_at": timezone.now(),
+                            "rejection_reason": reason
+                        }
+                    )
+                    print(f"[INVESTIGATION] Entry: {entry.id}, Created: {created}")
+
+                except Exception as e:
+                    print(f"[INVESTIGATION ERROR] Entry: {entry.id}, Error: {str(e)}")
+
         # -----------------------------
         # FINAL RESPONSE
         # -----------------------------
