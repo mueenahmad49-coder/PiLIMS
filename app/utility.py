@@ -28,7 +28,82 @@ import os,base64
 from django.conf import settings
 from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
+from jinja2 import Environment, ChainableUndefined
 
+
+
+# -----------------------------------------------------------------
+# Lenient Jinja rendering for report templates
+# -----------------------------------------------------------------
+class LenientUndefined(ChainableUndefined):
+    """
+    Undefined that never raises: attribute/item access chains, and
+    calling it (e.g. ``{{ none_value.title() }}``) renders as empty.
+    """
+
+    def __call__(self, *args, **kwargs):
+        return self
+
+
+class DateStr(str):
+    """
+    A str that also supports ``.strftime()`` when it holds a parseable
+    date / datetime, so templates calling ``value.strftime(...)`` on
+    JSON/SQL string dates keep working. Renders exactly like the
+    original string otherwise.
+    """
+
+    _FORMATS = (
+        "%Y-%m-%d",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M:%S.%f",
+        "%d/%m/%Y",
+        "%d-%m-%Y",
+        "%m/%d/%Y",
+    )
+
+    def _to_datetime(self):
+        text = self.strip()
+        if not text:
+            return None
+        try:
+            return datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            pass
+        for fmt in self._FORMATS:
+            try:
+                return datetime.strptime(text, fmt)
+            except ValueError:
+                continue
+        return None
+
+    def strftime(self, fmt):
+        dt = self._to_datetime()
+        return dt.strftime(fmt) if dt else str(self)
+
+
+def _wrap_report_values(value):
+    """Recursively wrap strings so templates can call .strftime() on them."""
+    if isinstance(value, str) and not isinstance(value, DateStr):
+        return DateStr(value)
+    if isinstance(value, dict):
+        return {k: _wrap_report_values(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_wrap_report_values(v) for v in value]
+    return value
+
+
+_report_jinja_env = Environment(undefined=LenientUndefined)
+
+
+def render_report_html(html_content, context):
+    """Render a report Jinja template without crashing on missing data."""
+    safe_context = {
+        key: _wrap_report_values(val) for key, val in context.items()
+    }
+    return _report_jinja_env.from_string(html_content or "").render(
+        safe_context
+    )
 
 
 # paginate queryset generic function
@@ -233,11 +308,16 @@ def update_status_with_history(entry, new_status, user,reason=None):
         )
 
 
+
 def generate_report(template_id, sample_id, request):
     temp_path = None
-    pdf_path = None
+    report = None
+
     try:
-        template_obj = models.QueryReportTemplate.objects.get(id=template_id)
+        template_obj = models.QueryReportTemplate.objects.get(
+            id=template_id
+        )
+
         entry = models.DynamicFormEntry.objects.get(id=sample_id)
 
         params = {"sample_id": int(sample_id)}
@@ -245,25 +325,38 @@ def generate_report(template_id, sample_id, request):
         # Execute SQL
         with connection.cursor() as cursor:
             cursor.execute(template_obj.sql_query, params)
+
             columns = [col[0] for col in cursor.description]
-            result = [dict(zip(columns, row)) for row in cursor.fetchall()]
+
+            result = [
+                dict(zip(columns, row))
+                for row in cursor.fetchall()
+            ]
 
         if not result:
+            print(f"No report data found for entry {sample_id}")
             return None
 
-        # Parse JSON field
+        # Parse JSON
         parsed_data = {}
+
         if "data" in result[0]:
+            raw_data = result[0]["data"]
+
             try:
-                parsed_data = json.loads(result[0]["data"])
-            except:
-                pass
-            
-        report = models.GeneratedReport.objects.create(
+                if isinstance(raw_data, str):
+                    parsed_data = json.loads(raw_data)
+                elif isinstance(raw_data, dict):
+                    parsed_data = raw_data
+            except (ValueError, TypeError) as e:
+                print(f"JSON parsing error: {e}")
+
+        # Get existing report or create new one
+        report, created = models.GeneratedReport.objects.get_or_create(
             sample=entry,
             template=template_obj
         )
-        
+
         context_data = {
             "rows": result,
             "entry": entry,
@@ -273,25 +366,22 @@ def generate_report(template_id, sample_id, request):
             "report_number": report.id,
         }
 
-        # Render HTML
-
+        # Render Jinja HTML
         html_content = template_obj.jinja_html_content or ""
         css_content = template_obj.css_content or ""
 
-        # Render Jinja HTML
-        jinja_template = JinjaTemplate(html_content)
-        rendered_html = jinja_template.render(context_data)
+        rendered_html = render_report_html(html_content, context_data)
 
-        # Report number
+        # Add report number
         report_html = f"""
         <div class="report-number">
             Report No: {report.id}
         </div>
         """
 
-        # Check whether HTML already contains body
-        if "</body>" in rendered_html.lower():
-            import re
+        import re
+
+        if re.search(r"</body\s*>", rendered_html, re.IGNORECASE):
             rendered_html = re.sub(
                 r"</body\s*>",
                 report_html + "</body>",
@@ -304,26 +394,29 @@ def generate_report(template_id, sample_id, request):
 
         # Default CSS
         default_css = """
-            .report-number {
-                position: fixed;
-                top: 5px;
-                right: 5px;
-                font-size: 10px;
-                font-weight: bold;
-            }
+        .report-number {
+            position: fixed;
+            top: 5px;
+            right: 5px;
+            font-size: 10px;
+            font-weight: bold;
+        }
         """
 
-        # Combine separate CSS with default CSS
         combined_css = f"""
         {css_content}
 
         {default_css}
         """
 
-        # --------------------------------
-        # GENERATE PDF
-        # --------------------------------
+        # Create temporary PDF file
+        with tempfile.NamedTemporaryFile(
+            delete=False,
+            suffix=".pdf"
+        ) as temp_pdf:
+            temp_path = temp_pdf.name
 
+        # Generate PDF only once
         html_document = HTML(
             string=rendered_html,
             base_url=request.build_absolute_uri("/")
@@ -333,38 +426,44 @@ def generate_report(template_id, sample_id, request):
             target=temp_path,
             stylesheets=[
                 CSS(string=combined_css)
-            ] if combined_css.strip() else []
+            ]
         )
 
-
-        # Generate PDF
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as temp_pdf:
-            temp_path = temp_pdf.name
-
-        HTML(string=rendered_html).write_pdf(
-            target=temp_path,
-            stylesheets=[CSS(string=default_css)]
-        )
-
-        # Save file
+        # Save PDF
         with open(temp_path, "rb") as f:
             file_content = ContentFile(f.read())
 
         pdf_filename = f"{template_obj.name}_entry_{sample_id}.pdf"
-        pdf_path = default_storage.save(f"reports/{pdf_filename}", file_content)
+
+        pdf_path = default_storage.save(
+            f"reports/{pdf_filename}",
+            file_content
+        )
+
         pdf_url = default_storage.url(pdf_path)
 
-        os.remove(temp_path)
-
+        # Update existing report
         report.pdf_url = pdf_url
+
         report.save(update_fields=["pdf_url"])
+
+        print(
+            f"[REPORT SUCCESS] Entry {sample_id}, "
+            f"Template: {template_obj.name}, URL: {pdf_url}"
+        )
 
         return pdf_url
 
     except Exception as e:
         import traceback
-        print(f"Report generation failed: {e}")
+
+        print(
+            f"[REPORT ERROR] Entry {sample_id}, "
+            f"Template {template_id}: {str(e)}"
+        )
+
         traceback.print_exc()
+
         return None
 
     finally:
@@ -1184,9 +1283,9 @@ def generate_ims_report( request, sample_id):
 
         context["sample_url"] = qr_url
 
-        rendered_html = JinjaTemplate(
-            template.jinja_html_content
-        ).render(context)
+        rendered_html = render_report_html(
+            template.jinja_html_content, context
+        )
 
         default_css = """
         @page { size:A4; margin:10mm; }
@@ -1285,6 +1384,12 @@ def execute_query(sql_query, params):
         ]
 
     return rows
+
+
+# Generic activity logger used throughout the system (see app/activity.py).
+# Signature: log_activity(user=None, action, model_name, object_id=None,
+#                         description=None, changes=None, extra=None, on_commit=False)
+from app.activity import log_activity  # noqa: E402,F401
 
 # def generate_atr_number(entry):
 #     if not entry.atr_number:

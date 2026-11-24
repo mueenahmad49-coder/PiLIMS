@@ -72,6 +72,7 @@ from app.utility import process_inspection, generate_ims_report
 import time as time_module
 from app.notification import create_sample_logged_notification, create_sample_completed_notification, create_out_of_specs_notification
 from app.excel_export import ExcelExportMixin
+from app.activity import log_activity
 
 
 def get_config(key, default=None):
@@ -170,6 +171,14 @@ class LoginView(views.APIView):
                 request.session["pending_2fa_user_id"] = user_auth.id
                 request.session.save()
 
+                log_activity(
+                    user=user_auth,
+                    action="login_2fa_pending",
+                    model_name="User",
+                    object_id=user_auth.id,
+                    description=f"{user_auth} passed password check, awaiting 2FA",
+                )
+
                 return Response(
                     {
                         "message": "2FA required",
@@ -184,6 +193,14 @@ class LoginView(views.APIView):
             token, _ = Token.objects.get_or_create(user=user_auth)
 
             update_last_login(None, user_auth)
+
+            log_activity(
+                user=user_auth,
+                action="login",
+                model_name="User",
+                object_id=user_auth.id,
+                description=f"{user_auth} logged in",
+            )
 
             user_data = UserSerializer(
                 user_auth,
@@ -241,6 +258,14 @@ class LogoutView(views.APIView):
     def post(self, request, *args, **kwargs):
         # Delete the current user's authentication token
         Token.objects.filter(user=request.user).delete()
+
+        log_activity(
+            user=request.user,
+            action="logout",
+            model_name="User",
+            object_id=request.user.id,
+            description=f"{request.user} logged out",
+        )
 
         return Response(
             {"message": "Logged out successfully."},
@@ -384,6 +409,14 @@ class TwoFactorVerifyView(APIView):
             token, _ = Token.objects.get_or_create(user=user)
             update_last_login(None, user)
             session.delete()
+
+            log_activity(
+                user=user,
+                action="login",
+                model_name="User",
+                object_id=user.id,
+                description=f"{user} logged in (2FA verified)",
+            )
 
             user_data = UserSerializer(user, context={"request": request}).data
 
@@ -1531,7 +1564,18 @@ class DynamicSampleFormEntryViewSet(viewsets.ModelViewSet, ExcelExportMixin):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
+        old_disposals = dict(entries.values_list("id", "disposal"))
         updated_count = entries.update(disposal=disposal)
+
+        # queryset.update() bypasses signals -> log each sample explicitly
+        for entry_id, old_disposal in old_disposals.items():
+            log_activity(
+                action="disposal_update",
+                model_name="Manage Sample",
+                object_id=entry_id,
+                description=f"Manage Sample #{entry_id} disposal: {old_disposal} -> {disposal}",
+                changes={"old": {"disposal": old_disposal}, "new": {"disposal": disposal}},
+            )
 
         return Response(
             {
@@ -1548,6 +1592,55 @@ class DynamicSampleFormEntryViewSet(viewsets.ModelViewSet, ExcelExportMixin):
     # Update Status Endpoint
     # -----------------------------
 
+    @staticmethod
+    def _resolve_product_type_code(entry):
+        """
+        Normalize the entry's product type to a Product.PRODUCT_TYPE code
+        (e.g. "FINISHED_GOODS"). Handles:
+          - codes stored directly ("FINISHED_GOODS")
+          - "Product Types" list Value ids (109 / "109")
+          - display names ("Finished Goods")
+          - fallback to the linked Product's product_type
+        """
+        data = entry.data or {}
+        valid_codes = {
+            code for code, _ in models.Product._meta
+            .get_field("product_type").choices
+        }
+
+        def normalize(text):
+            return str(text).strip().upper().replace(" ", "_")
+
+        raw = data.get("Product Type")
+
+        if raw not in (None, ""):
+            raw_str = str(raw).strip()
+
+            if raw_str.isdigit():
+                value_obj = models.Value.objects.filter(
+                    id=int(raw_str)
+                ).first()
+                if value_obj:
+                    raw_str = value_obj.value
+
+            code = normalize(raw_str)
+            if code in valid_codes:
+                return code
+
+        # Fallback: use the linked Product's type
+        product_id = data.get("Product")
+        if product_id not in (None, ""):
+            try:
+                product = models.Product.objects.filter(
+                    id=int(product_id)
+                ).first()
+            except (TypeError, ValueError):
+                product = None
+            if product and product.product_type:
+                return product.product_type
+
+        return str(raw or "")
+
     def update_oracle_lot_status(self, entry, new_status):
         config = settings.ORACLE_FSCM_CONFIG
 
@@ -1561,8 +1654,9 @@ class DynamicSampleFormEntryViewSet(viewsets.ModelViewSet, ExcelExportMixin):
                 f"Batch Number not found for entry {entry.id}"
             )
 
-        # Product type from DynamicFormEntry JSON
-        product_type = (entry.data or {}).get("Product Type", "")
+        # Product type from DynamicFormEntry JSON (may be a code like
+        # "FINISHED_GOODS" or a "Product Types" list Value id like 109)
+        product_type = self._resolve_product_type_code(entry)
 
         status_mapping = {
             "rejected": "QC Reject",
@@ -1810,6 +1904,19 @@ class DynamicSampleFormEntryViewSet(viewsets.ModelViewSet, ExcelExportMixin):
                 id__in=[entry.id for entry in entries]
             ).update(analyst=analyst)
 
+            # queryset.update() bypasses signals -> log each sample explicitly
+            for entry in entries:
+                log_activity(
+                    action="assign_analyst",
+                    model_name="Manage Sample",
+                    object_id=entry.id,
+                    description=f"Analyst {analyst} assigned to Manage Sample #{entry.id}",
+                    changes={
+                        "old": {"analyst": entry.analyst_id},
+                        "new": {"analyst": analyst.id},
+                    },
+                )
+
             return Response({
                 "message": "Analyst assigned",
                 "updated_ids": [entry.id for entry in entries]
@@ -1977,6 +2084,10 @@ class DynamicSampleFormEntryViewSet(viewsets.ModelViewSet, ExcelExportMixin):
                     exists = models.GeneratedReport.objects.filter(
                         sample=entry,
                         template=template
+                    ).exclude(
+                        pdf_url__isnull=True
+                    ).exclude(
+                        pdf_url=""
                     ).exists()
 
                     if exists:
@@ -3919,16 +4030,27 @@ class ActivityViewSet(viewsets.ModelViewSet, ExcelExportMixin):
         writer = csv.writer(buffer)
 
         # ✅ Write header
-        writer.writerow(["User Name", "Model Name", "Object ID", "Action", "Description", "Created At"])
+        writer.writerow([
+            "User Name", "Model Name", "Object ID", "Action", "Description",
+            "Changes", "Extra", "Method", "Path", "Status Code", "IP Address",
+            "Request ID", "Created At",
+        ])
 
         # ✅ Write rows
-        for activity in activities:
+        for activity in activities.select_related("user").iterator():
             writer.writerow([
                 activity.user.name if activity.user else "Anonymous",
                 activity.model_name,
                 activity.object_id or "",
                 activity.action,
                 activity.description or "",
+                json.dumps(activity.changes, default=str) if activity.changes else "",
+                json.dumps(activity.extra, default=str) if activity.extra else "",
+                activity.method or "",
+                activity.path or "",
+                activity.status_code or "",
+                activity.ip_address or "",
+                activity.request_id or "",
                 activity.created_at.strftime("%Y-%m-%d %H:%M:%S") if activity.created_at else "",
             ])
 
@@ -7215,6 +7337,27 @@ class SampleAnalysisResultViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated, HasModulePermission]
     pagination_class = CustomPageNumberPagination
 
+    @staticmethod
+    def _log_review(results, new_status, user):
+        """queryset.update() bypasses signals -> log each result explicitly."""
+        for result_id, old_status in results.values_list("id", "status"):
+            log_activity(
+                user=user,
+                action="status_change",
+                model_name="SampleAnalysisResult",
+                object_id=result_id,
+                description=(
+                    f"SampleAnalysisResult #{result_id} status changed: "
+                    f"{old_status} -> {new_status}"
+                ),
+                changes={
+                    "old": {"status": old_status},
+                    "new": {"status": new_status},
+                },
+                extra={"reviewed_by": user.id},
+                on_commit=True,
+            )
+
     @action(detail=True, methods=["post"], url_path="review")
     def review(self, request, pk=None):
 
@@ -7244,6 +7387,7 @@ class SampleAnalysisResultViewSet(viewsets.ModelViewSet):
         # -------------------------
         if action == "reject":
 
+            self._log_review(sample_results, "rejected", request.user)
             sample_results.update(
                 status="rejected",
                 reviewed_by=request.user,
@@ -7345,6 +7489,7 @@ class SampleAnalysisResultViewSet(viewsets.ModelViewSet):
 
                 updated += 1
 
+            self._log_review(sample_results, "approved", request.user)
             sample_results.update(
                 status="approved",
                 reviewed_by=request.user,

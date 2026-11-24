@@ -1225,10 +1225,22 @@ class SystemConfiguration(models.Model):
 
     
 class Activity(BaseModel):
+    # Common action values (not enforced - custom operations such as
+    # "release", "hold", "export_to_csv", "review" are stored as-is).
     ACTION_CHOICES = [
         ("create", "Created"),
         ("update", "Updated"),
         ("delete", "Deleted"),
+        ("soft_delete", "Soft Deleted"),
+        ("restore", "Restored"),
+        ("status_change", "Status Changed"),
+        ("m2m_add", "Relation Added"),
+        ("m2m_remove", "Relation Removed"),
+        ("m2m_clear", "Relations Cleared"),
+        ("view", "Viewed"),
+        ("login", "Login"),
+        ("logout", "Logout"),
+        ("login_failed", "Login Failed"),
     ]
 
     user = models.ForeignKey(
@@ -1238,11 +1250,19 @@ class Activity(BaseModel):
         blank=True,
         related_name="activities",
     )
-    model_name = models.CharField(max_length=100)
-    object_id = models.CharField(max_length=100, null=True, blank=True)
-    action = models.CharField(max_length=20, choices=ACTION_CHOICES)
+    model_name = models.CharField(max_length=100, db_index=True)
+    object_id = models.CharField(max_length=100, null=True, blank=True, db_index=True)
+    action = models.CharField(max_length=100, db_index=True)
     description = models.TextField(blank=True, null=True)
-    changes = models.JSONField(null=True, blank=True) 
+    changes = models.JSONField(null=True, blank=True)  # {"old": {...}, "new": {...}}
+    extra = models.JSONField(null=True, blank=True)  # payload, reason, ids, etc.
+
+    # Request metadata (same request_id = same operation)
+    request_id = models.CharField(max_length=64, null=True, blank=True, db_index=True)
+    ip_address = models.CharField(max_length=64, null=True, blank=True)
+    path = models.CharField(max_length=500, null=True, blank=True)
+    method = models.CharField(max_length=10, null=True, blank=True)
+    status_code = models.PositiveSmallIntegerField(null=True, blank=True)
 
     def __str__(self):
         return f"{self.user} {self.action} {self.model_name}"
