@@ -2028,7 +2028,7 @@ class DynamicSampleFormEntryViewSet(viewsets.ModelViewSet, ExcelExportMixin):
             if new_status == "reactivate":
 
                 update_status_with_history(
-                    entry, "in_progress", user, reason=reason
+                    entry, "completed", user, reason=reason
                 )
 
                 continue
@@ -3342,6 +3342,17 @@ class AnalysisResultSubmitView(TrackUserMixin, APIView):
         if entry.status == "hold":
             return Response(
                 {"error": "Entry is on hold. Results cannot be submitted."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        # ---------------------------
+        # Released Status Check
+        # ---------------------------
+        if entry.status == "release":
+            return Response(
+                {
+                    "error": "Entry has been released. Results cannot be entered or modified."
+                },
                 status=status.HTTP_400_BAD_REQUEST
             )
 
