@@ -56,7 +56,7 @@ from django.db import connection
 from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import csrf_exempt
 from jinja2 import Template as JinjaTemplate
-from .pagination import CustomPageNumberPagination
+from .pagination import CustomPageNumberPagination, CustomOrderingFilter
 from datetime import datetime, timedelta
 import qrcode
 import base64
@@ -1493,7 +1493,7 @@ class DynamicSampleFormEntryViewSet(viewsets.ModelViewSet, ExcelExportMixin):
     serializer_class = DynamicFormEntrySerializer
     permission_classes = [IsAuthenticated, HasModulePermission]
     parser_classes = [MultiPartParser, FormParser, JSONParser]
-    filter_backends = [GenericAdvancedSearchFilter]
+    filter_backends = [GenericAdvancedSearchFilter, CustomOrderingFilter]
     pagination_class = CustomPageNumberPagination
 
     def get_queryset(self):
@@ -5287,6 +5287,7 @@ class AddCommentToRequest(APIView):
 
 from io import BytesIO
 from pypdf import PdfReader, PdfWriter
+
 class DynamicFormEntryCompactTicketPDFView(APIView):
     """
     GET /api/samples/compact-ticket-pdf/?sample_id=&download=true
@@ -5297,11 +5298,18 @@ class DynamicFormEntryCompactTicketPDFView(APIView):
         download = request.query_params.get("download")
 
         if not sample_id:
-            return Response({"error": "sample_id required"}, status=400)
+            return Response(
+                {"error": "sample_id required"},
+                status=400
+            )
 
-        entry = get_object_or_404(models.DynamicFormEntry, id=sample_id)
+        entry = get_object_or_404(
+            models.DynamicFormEntry,
+            id=sample_id
+        )
 
         # ---------------- SERIALIZED DATA ----------------
+
         from .serializers import DynamicFormEntrySerializer
 
         serializer = DynamicFormEntrySerializer(
@@ -5310,16 +5318,58 @@ class DynamicFormEntryCompactTicketPDFView(APIView):
         )
 
         serialized_data = serializer.data
-        formatted_data = serialized_data.get("data", {})
+        formatted_data = serialized_data.get("data", {}) or {}
+
+        # ---------------- LABEL FIELD DATA ----------------
+
+        def get_field(*keys, default=""):
+            for key in keys:
+                value = formatted_data.get(key)
+                if value not in (None, ""):
+                    return value
+            return default
 
         product_name = (
-            formatted_data.get("Product")
-            or formatted_data.get("product")
-            or ""
+            get_field("Product", "product", "Product Name", "product_name")
+        )
+
+        batch_number = get_field(
+            "Batch Number",
+            "batch_number",
+            "Batch"
+        )
+
+        product_type = get_field(
+            "Product Type",
+            "product_type"
+        )
+
+        expiration_date = get_field(
+            "Expiration Date",
+            "Expiry Date",
+            "exp_date",
+            "expiration_date"
+        )
+
+        manufacturing_date = get_field(
+            "Manufacturing Date",
+            "Mfg Date",
+            "mfg_date",
+            "manufacturing_date"
+        )
+
+        sampled_by = get_field(
+            "Sampled By",
+            "Sampled by",
+            "sampled_by",
+            "Sample By"
         )
 
         # ---------------- QR CODE ----------------
-        qr_url = f"{settings.FRONTEND_BASE_URL}/sample-details/{entry.id}"
+
+        qr_url = (
+            f"{settings.FRONTEND_BASE_URL}/sample-details/{entry.id}"
+        )
 
         qr = qrcode.QRCode(
             box_size=3,
@@ -5336,10 +5386,81 @@ class DynamicFormEntryCompactTicketPDFView(APIView):
 
         buffer = BytesIO()
         img.save(buffer, format="PNG")
-        qr_base64 = base64.b64encode(buffer.getvalue()).decode()
+
+        qr_base64 = base64.b64encode(
+            buffer.getvalue()
+        ).decode()
+
         buffer.close()
 
+        # ---------------- COMMON LABEL HTML ----------------
+
+        def generate_label(label_title):
+
+            return f"""
+            <div class="label">
+
+                <div class="qr">
+
+                    <img
+                        src="data:image/png;base64,{qr_base64}"
+                        width="28mm"
+                        height="28mm"
+                    >
+
+                    <div class="label-title">
+                        {label_title}
+                    </div>
+
+                </div>
+
+                <div class="details">
+
+                    <!-- 1. PRODUCT NAME -->
+
+                    <strong>
+                        {product_name}
+                    </strong>
+
+                    <!-- 2. ID -->
+
+                    <div>
+                        ID: {entry.sample_text_id}
+                    </div>
+
+                    <!-- 3. BATCH NUMBER -->
+
+                    <div>
+                        Batch Number: {batch_number}
+                    </div>
+
+                    <!-- 4. PRODUCT TYPE -->
+
+                    <div>
+                        Product Type: {product_type}
+                    </div>
+
+                    <!-- 5. EXPIRATION + MANUFACTURING DATE -->
+
+                    <div class="date-row">
+                        Expiration Date: {expiration_date}
+                        &nbsp; | &nbsp;
+                        Manufacturing Date: {manufacturing_date}
+                    </div>
+
+                    <!-- 6. SAMPLED BY -->
+
+                    <div>
+                        Sampled By: {sampled_by}
+                    </div>
+
+                </div>
+
+            </div>
+            """
+
         # ---------------- HTML ----------------
+
         html_content = f"""
         <!DOCTYPE html>
         <html>
@@ -5381,7 +5502,7 @@ class DynamicFormEntryCompactTicketPDFView(APIView):
             overflow: hidden;
         }}
 
-        /* ---------------- QR HALF ---------------- */
+        /* ---------------- QR SECTION ---------------- */
 
         .qr {{
             width: 30%;
@@ -5393,22 +5514,6 @@ class DynamicFormEntryCompactTicketPDFView(APIView):
             justify-content: center;
 
             flex-shrink: 0;
-        }}
-
-        .details {{
-            width: 70%;
-            height: 34.5mm;
-
-            box-sizing: border-box;
-            padding-left: 1mm;
-
-            line-height: 1.2;
-            font-size: 18px;
-
-            overflow: hidden;
-
-            word-wrap: break-word;
-            overflow-wrap: break-word;
         }}
 
         .qr img {{
@@ -5427,22 +5532,41 @@ class DynamicFormEntryCompactTicketPDFView(APIView):
             text-align: center;
         }}
 
-        /* ---------------- TEXT HALF ---------------- */
+        /* ---------------- DETAILS SECTION ---------------- */
 
+        .details {{
+            flex: 1;
+            height: 34.5mm;
+            box-sizing: border-box;
+            padding: 1mm 0 1mm 1mm;
+
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+
+            font-size: 10px;
+            line-height: 1.3;
+
+            overflow: hidden;
+            overflow-wrap: break-word;
+        }}
 
         .details strong {{
             display: block;
-
             font-size: 13px;
-
+            font-weight: bold;
             line-height: 1.15;
-
-            margin-bottom: 1mm;
         }}
 
-        .details span {{
+        .details div {{
             font-size: 10px;
-            line-height: 1.2;
+            line-height: 1.3;
+        }}
+
+        .date-row {{
+            font-size: 8px !important;
+            white-space: normal;
+            overflow-wrap: anywhere;
         }}
 
         </style>
@@ -5451,96 +5575,13 @@ class DynamicFormEntryCompactTicketPDFView(APIView):
 
         <body>
 
-        <!-- ================= LAB SAMPLE LABEL ================= -->
+            <!-- LAB SAMPLE LABEL -->
 
-        <div class="label">
+            {generate_label("Lab Sample Label")}
 
-            <div class="qr">
+            <!-- RETAINING LABEL -->
 
-                <img
-                    src="data:image/png;base64,{qr_base64}"
-                    width="28mm"
-                    height="28mm"
-                >
-
-                <div class="label-title">
-                    Lab Sample Label
-                </div>
-
-            </div>
-
-            <div class="details">
-
-                <strong>
-                    {product_name}
-                </strong>
-
-                <span>
-                    ID: {entry.sample_text_id}
-                </span>
-                <br/>
-        """
-
-        # ---------------- FORMATTED DATA ----------------
-
-        for k, v in formatted_data.items():
-            html_content += f"""
-                <span>
-                    {k}: {v}
-                </span>
-                <br/>
-            """
-
-        html_content += """
-            </div>
-
-        </div>
-
-
-        <!-- ================= RETAINING LABEL ================= -->
-
-        <div class="label">
-
-            <div class="qr">
-
-                <img
-                    src="data:image/png;base64,""" + qr_base64 + """"
-                    width="28mm"
-                    height="28mm"
-                >
-
-                <div class="label-title">
-                    Retaining Label
-                </div>
-
-            </div>
-
-            <div class="details">
-
-                <strong>
-        """ + str(product_name) + """
-                </strong>
-
-                <span>
-                    ID: """ + str(entry.sample_text_id) + """
-                </span>
-                <br/>
-        """
-
-        # ---------------- FORMATTED DATA ----------------
-
-        for k, v in formatted_data.items():
-            html_content += f"""
-                <span>
-                    {k}: {v}
-                </span>
-                <br/>
-            """
-
-        html_content += """
-            </div>
-
-        </div>
+            {generate_label("Retaining Label")}
 
         </body>
         </html>
@@ -5555,41 +5596,44 @@ class DynamicFormEntryCompactTicketPDFView(APIView):
 
             temp_path = temp.name
 
-        HTML(string=html_content).write_pdf(
-            temp_path,
-            stylesheets=[
-                CSS(
-                    string="""
-                    @page {
-                        size: 100mm 37.5mm;
-                        margin: 0;
-                    }
-                    """
-                )
-            ]
-        )
+        try:
 
-        # ---------------- ROTATE PDF ----------------
+            HTML(
+                string=html_content,
+                base_url=settings.BASE_DIR
+            ).write_pdf(
+                temp_path,
+                stylesheets=[
+                    CSS(
+                        string="""
+                        @page {
+                            size: 100mm 37.5mm;
+                            margin: 0;
+                        }
+                        """
+                    )
+                ]
+            )
 
-        reader = PdfReader(temp_path)
-        writer = PdfWriter()
+            # ---------------- ROTATE PDF ----------------
 
-        for page in reader.pages:
+            reader = PdfReader(temp_path)
+            writer = PdfWriter()
 
-            try:
+            for page in reader.pages:
+
                 page.rotate(90)
-            except:
-                page.rotate_clockwise(90)
+                writer.add_page(page)
 
-            writer.add_page(page)
+            output = BytesIO()
 
-        output = BytesIO()
+            writer.write(output)
+            output.seek(0)
 
-        writer.write(output)
+        finally:
 
-        output.seek(0)
-
-        os.remove(temp_path)
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
 
         # ---------------- RESPONSE ----------------
 
@@ -5602,7 +5646,7 @@ class DynamicFormEntryCompactTicketPDFView(APIView):
 
         response["Content-Disposition"] = (
             f'attachment; filename="{filename}"'
-            if download
+            if download == "true"
             else f'inline; filename="{filename}"'
         )
 
@@ -6045,19 +6089,32 @@ class PreparationLabelPDFView(APIView):
             padding:0;
         }}
 
-        .label {
+        .label {{
+            width: 100mm;
+            height: 37.5mm;
+            box-sizing: border-box;
+
             display: flex;
             flex-direction: row;
+            align-items: stretch;
+
+            margin: 0;
+            padding: 1.5mm;
             gap: 2mm;
-            padding: 1mm;
-            height: 35mm;
-            box-sizing: border-box;
-        }
+
+            overflow: hidden;
+        }}
 
         .qr {
-            width: 50%;
-            text-align: center;
-            flex: none;
+            width: 30%;
+            height: 34.5mm;
+
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+
+            flex-shrink: 0;
         }
 
         .details {

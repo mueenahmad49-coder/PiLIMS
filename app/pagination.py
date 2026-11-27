@@ -30,3 +30,22 @@ class CustomPageNumberPagination(PageNumberPagination):
             "previous": self.get_previous_link(),
             "results": data,
         })
+
+
+from rest_framework.filters import OrderingFilter
+class CustomOrderingFilter(OrderingFilter):
+    ordering_param = "ordering"
+    
+    def get_ordering(self, request, queryset, view):
+        ordering = request.query_params.get(self.ordering_param)
+
+        if ordering == "newest_to_oldest":
+            return ["-created_at"]
+
+        elif ordering == "oldest_to_newest":
+            return ["created_at"]
+
+        return super().get_ordering(request, queryset, view)
+
+    
+
