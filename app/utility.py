@@ -786,6 +786,100 @@ def get_product(product_name):
         name__iexact=str(product_name).strip()
     ).first()
 
+# ----------------------------------
+# FIELD AUTO-FILL RULES (configured per SampleField.auto_fill)
+# ----------------------------------
+# Rule shape (stored on the target field, managed from the Sample Form builder):
+#   {"type": "date_offset", "source_field": "Manufacturing Date",
+#    "years": 1, "months": 0, "days": 0, "editable": true}
+# editable=true  -> value is pre-filled but the user may override it
+# editable=false -> value is always computed (FE should render it read-only)
+AUTO_FILL_TYPES = {
+    "date_offset": "Date = another date field + years/months/days",
+}
+DATE_OFFSET_UNITS = ("years", "months", "days")
+
+
+def validate_auto_fill_rule(rule, target_name, form_fields):
+    """Return an error string, or None if the rule is valid.
+
+    form_fields: {field_name: field_property} for all fields of the same form.
+    """
+    if not isinstance(rule, dict):
+        return "auto_fill must be an object."
+    if rule.get("type") not in AUTO_FILL_TYPES:
+        return f"auto_fill.type must be one of: {', '.join(AUTO_FILL_TYPES)}."
+
+    source = rule.get("source_field")
+    if not source or source not in form_fields:
+        return f"auto_fill.source_field '{source}' is not a field of this form."
+    if source == target_name:
+        return "auto_fill.source_field cannot be the field itself."
+
+    if rule["type"] == "date_offset":
+        date_props = ("date", "date_time")
+        if form_fields.get(target_name) not in date_props or form_fields.get(source) not in date_props:
+            return "date_offset can only be used between date fields."
+        for unit in DATE_OFFSET_UNITS:
+            if not isinstance(rule.get(unit, 0), int):
+                return f"auto_fill.{unit} must be an integer."
+        if not any(rule.get(unit) for unit in DATE_OFFSET_UNITS):
+            return "date_offset needs at least one of years, months or days."
+    if not isinstance(rule.get("editable", True), bool):
+        return "auto_fill.editable must be true or false."
+    return None
+
+
+def compute_auto_fill(rule, source_value):
+    """Compute the target value from the source value, or None if not possible."""
+    if source_value in (None, ""):
+        return None
+    if rule.get("type") == "date_offset":
+        from dateutil.relativedelta import relativedelta
+        try:
+            if hasattr(source_value, "year"):
+                base = source_value
+            else:
+                base = datetime.strptime(str(source_value).strip()[:10], "%Y-%m-%d")
+        except ValueError:
+            return None
+        # relativedelta clamps month ends: 29 Feb + 1 year -> 28 Feb
+        result = base + relativedelta(**{u: rule.get(u, 0) for u in DATE_OFFSET_UNITS})
+        return result.strftime("%Y-%m-%d")
+    return None
+
+
+def apply_auto_fill(fields, data, old_data=None):
+    """Apply every field's auto_fill rule to `data` (in place) and return it.
+
+    fields:   the form's SampleField objects (in form order).
+    old_data: previous entry data on update, None on create.
+
+    A computed value is written when the rule is not editable, when the target
+    is empty, or (on update) when the source changed and the user left the
+    target untouched.
+    """
+    for field in fields:
+        rule = field.auto_fill
+        if not rule:
+            continue
+        target, source = field.field_name, rule.get("source_field")
+        value = compute_auto_fill(rule, data.get(source))
+        if value is None:
+            continue
+
+        source_changed = old_data is not None and data.get(source) != old_data.get(source)
+        target_untouched = old_data is not None and data.get(target) == old_data.get(target)
+
+        if (
+            not rule.get("editable", True)
+            or not data.get(target)
+            or (source_changed and target_untouched)
+        ):
+            data[target] = value
+    return data
+
+
 def build_entry_data(row, product):
 
     clean_data = {}
@@ -810,6 +904,7 @@ def build_entry_data(row, product):
 def process_excel_file(file, user, sample_form):
 
     sheets = pd.read_excel(file, sheet_name=None)
+    form_fields = list(sample_form.fields.all())
 
     all_entries = []
 
@@ -833,6 +928,7 @@ def process_excel_file(file, user, sample_form):
             # CLEAN DATA BUILD
             # -------------------------
             clean_data = build_entry_data(row, product)
+            apply_auto_fill(form_fields, clean_data)
 
             entry.data = clean_data
             entry.save()
@@ -1199,6 +1295,7 @@ def create_sample_from_inspection(inspection, user):
             else:
                 clean_data[field.field_name] = None
 
+        apply_auto_fill(sample_form.fields.all(), clean_data)
         entry.data = clean_data
         entry.save()
 

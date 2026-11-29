@@ -42,7 +42,7 @@ import tempfile
 import os,base64
 from django.db.models import Count, Sum, Avg, Q, F, ExpressionWrapper, DurationField
 from .filters import GenericSearchFilter, GenericAdvancedSearchFilter
-from .utility import create_entry_analyses,update_status_with_history
+from .utility import create_entry_analyses,update_status_with_history, apply_auto_fill, AUTO_FILL_TYPES
 
 from app.serializers import ComponentResultSerializer
 from app.user_limit import check_user_limit, check_concurrent_user_limit
@@ -1163,6 +1163,13 @@ class SampleFormViewSet(TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin)
 
         return Response({"type": field_property, "options": []})
 
+    @action(detail=False, methods=['get'], url_path='auto-fill-types')
+    def auto_fill_types(self, request):
+        """Rule types the form builder can offer for a field's auto_fill."""
+        return Response([
+            {"type": key, "label": label} for key, label in AUTO_FILL_TYPES.items()
+        ])
+
 
 class SampleFormSchemaView(APIView):
     permission_classes = [IsAuthenticated, HasModulePermission]
@@ -1192,6 +1199,7 @@ class SampleFormSchemaView(APIView):
                 "name": sample_field.field_name,
                 "type": mapping.get(sample_field.field_property, field_obj.__class__.__name__),
                 "required": sample_field.required,
+                "auto_fill": sample_field.auto_fill,
             }
 
             if sample_field.list_ref:
@@ -1385,7 +1393,8 @@ class SampleFormSubmitView(APIView):
             # ----------------------------------
             #  HANDLE FORM FIELDS
             # ----------------------------------
-            for field in sample_form.fields.all():
+            form_fields = list(sample_form.fields.all())
+            for field in form_fields:
 
                 value = (
                     request.FILES.getlist(field.field_name)
@@ -1436,6 +1445,9 @@ class SampleFormSubmitView(APIView):
 
                 # 4️⃣ NORMAL FIELD
                 clean_data[field.field_name] = value
+
+            # Apply auto-fill rules defined on the form's fields
+            apply_auto_fill(form_fields, clean_data)
 
             # ----------------------------------
             #  MANUAL + AUTO ANALYSES (DB ONLY)
@@ -2564,6 +2576,7 @@ class RequestFormSubmitView(TrackUserMixin,APIView):
                                 value.isoformat() if isinstance(value, datetime) else value
                             )
 
+                    apply_auto_fill(sample_form.fields.all(), clean_sample)
                     sample_entry.data = clean_sample
                     sample_entry.save()
 
@@ -2730,6 +2743,7 @@ class DynamicRequestFormEntryViewSet(TrackUserMixin,viewsets.ModelViewSet, Excel
                             value.isoformat() if isinstance(value, datetime) else value
                         )
 
+                apply_auto_fill(sample_form.fields.all(), clean_sample, old_data=sample_entry.data or None)
                 sample_entry.data = clean_sample
                 sample_entry.save()
                 sample_entry_list.append(sample_entry)

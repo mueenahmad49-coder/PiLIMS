@@ -566,6 +566,8 @@ class SampleField(BaseModel):
     order = models.IntegerField(default=0)
     required = models.BooleanField(default=False) 
     unique = models.BooleanField(default=False)
+    # Auto-fill rule, e.g. {"type": "date_offset", "source_field": "Manufacturing Date", "years": 1}
+    auto_fill = models.JSONField(blank=True, null=True)
 
     def __str__(self):
         return f"{self.field_name} ({self.sample_form.sample_name})"

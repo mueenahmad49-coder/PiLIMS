@@ -19,7 +19,7 @@ from django.core.files.storage import default_storage
 from django.core.files.base import ContentFile
 import json
 from .choices import ComponentTypes
-from app.utility import process_inspection
+from app.utility import process_inspection, apply_auto_fill, validate_auto_fill_rule, AUTO_FILL_TYPES
 from datetime import datetime
 
 def get_config(key, default=None):
@@ -1431,8 +1431,18 @@ class SampleFieldSerializer(serializers.ModelSerializer):
         model = models.SampleField
         fields = [
             'id', 'field_name', 'field_property', 'list_ref',
-            'link_to_table', 'order', 'required', 'unique'
+            'link_to_table', 'order', 'required', 'unique', 'auto_fill'
         ]
+
+
+def rename_entry_data_key(sample_form, old_name, new_name):
+    """Field renamed in the builder -> move the value in existing Sample Log entries."""
+    for entry in models.DynamicFormEntry.objects.filter(form=sample_form).only("id", "data"):
+        data = entry.data or {}
+        if old_name in data and new_name not in data:
+            data[new_name] = data.pop(old_name)
+            entry.data = data
+            entry.save(update_fields=["data"])
 
 
 class SampleFormSerializer(serializers.ModelSerializer):
@@ -1476,6 +1486,16 @@ class SampleFormSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({
                 "error": "A sample form with the same name and version already exists."
             })
+
+        # Auto-fill rules must reference fields of this same form
+        fields_data = attrs.get("fields")
+        if fields_data is not None:
+            form_fields = {f["field_name"]: f.get("field_property") for f in fields_data}
+            for f in fields_data:
+                if f.get("auto_fill"):
+                    error = validate_auto_fill_rule(f["auto_fill"], f["field_name"], form_fields)
+                    if error:
+                        raise serializers.ValidationError({"error": f"{f['field_name']}: {error}"})
 
         return attrs
 
@@ -1531,6 +1551,9 @@ class SampleFormSerializer(serializers.ModelSerializer):
                 if field_id and field_id in existing_fields:
                     # Update existing
                     field_instance = existing_fields[field_id]
+                    new_name = field_data.get('field_name')
+                    if new_name and new_name != field_instance.field_name:
+                        rename_entry_data_key(instance, field_instance.field_name, new_name)
                     for attr, value in field_data.items():
                         setattr(field_instance, attr, value)
                     field_instance.save()
@@ -1693,6 +1716,10 @@ class DynamicFormEntrySerializer(serializers.ModelSerializer):
                 new_data[key] = [file_path]
             else:
                 new_data[key] = value
+
+        # Apply the form's auto-fill rules (e.g. Expiry Date = Manufacturing Date + 1y)
+        if instance.form_id:
+            apply_auto_fill(instance.form.fields.all(), new_data, old_data=instance.data or {})
 
         instance.data = new_data
 
