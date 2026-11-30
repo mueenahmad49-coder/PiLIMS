@@ -182,6 +182,10 @@ DATABASES = {
         'OPTIONS': {
             'charset': 'utf8mb4',
         },
+        # Reuse DB connections across requests instead of opening a new
+        # MySQL connection (TCP + auth handshake) on every API call.
+        "CONN_MAX_AGE": int(os.getenv("DB_CONN_MAX_AGE", "60")),
+        "CONN_HEALTH_CHECKS": True,
     }
 }
 

@@ -98,6 +98,16 @@ def log_create_update(sender, instance, created, raw=False, update_fields=None, 
         return
 
     try:
+        # Noise-only saves (e.g. last_activity on every authenticated request)
+        # are never logged: return before snapshotting the instance.
+        if (
+            not created
+            and getattr(instance, "_activity_old", None) is None
+            and update_fields
+            and set(update_fields) <= NOISE_FIELDS
+        ):
+            return
+
         name = sender.__name__
         new = model_to_dict(instance)
 

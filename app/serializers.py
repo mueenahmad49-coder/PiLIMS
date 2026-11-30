@@ -22,10 +22,39 @@ from .choices import ComponentTypes
 from app.utility import process_inspection, apply_auto_fill, validate_auto_fill_rule, AUTO_FILL_TYPES
 from datetime import datetime
 
+from app.query_optimizations import (
+    entry_analyses_queryset,
+    entry_reports_queryset,
+    optimize_entry_queryset,
+    related_ids,
+)
+
+
 def get_config(key, default=None):
     from .models import SystemConfiguration
     config = SystemConfiguration.objects.filter(key=key).first()
     return config.value if config else default
+
+
+_TABLE_MODEL_CACHE = {}
+
+
+def _model_for_table(table_name):
+    """
+    Model whose db_table is `table_name` (None if no such model).
+    Same lookup as looping over every app's models, but done once per table.
+    """
+    if table_name not in _TABLE_MODEL_CACHE:
+        model = None
+        for app_config in apps.get_app_configs():
+            for m in app_config.get_models():
+                if m._meta.db_table == table_name:
+                    model = m
+                    break
+            if model:
+                break
+        _TABLE_MODEL_CACHE[table_name] = model
+    return _TABLE_MODEL_CACHE[table_name]
 
 
 ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/gif']  # Allowed MIME types
@@ -573,7 +602,7 @@ class TestMethodSerializer(serializers.ModelSerializer):
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
-        data['user_groups_ids'] = list(instance.user_groups.values_list('id', flat=True))
+        data['user_groups_ids'] = related_ids(instance.user_groups)
         return data
 
     def validate(self, attrs):
@@ -860,7 +889,7 @@ class InstrumentSerializer(serializers.ModelSerializer):
     def to_representation(self, instance):
         """Add user_groups_ids to GET response"""
         data = super().to_representation(instance)
-        data['user_groups_ids'] = list(instance.user_groups.values_list('id', flat=True))
+        data['user_groups_ids'] = related_ids(instance.user_groups)
         return data
 
     def create(self, validated_data):
@@ -1272,7 +1301,7 @@ class InventorySerializer(serializers.ModelSerializer):
     def to_representation(self, instance):
         """Add user_groups_ids to GET response"""
         data = super().to_representation(instance)
-        data['user_groups_ids'] = list(instance.user_groups.values_list('id', flat=True))
+        data['user_groups_ids'] = related_ids(instance.user_groups)
         return data
 
     
@@ -1370,7 +1399,7 @@ class ListSerializer(serializers.ModelSerializer):
     def to_representation(self, instance):
         """Add user_groups_ids to GET response"""
         data = super().to_representation(instance)
-        data['user_groups_ids'] = list(instance.user_groups.values_list('id', flat=True))
+        data['user_groups_ids'] = related_ids(instance.user_groups)
         return data
 
     def create(self, validated_data):
@@ -1502,8 +1531,8 @@ class SampleFormSerializer(serializers.ModelSerializer):
     def to_representation(self, instance):
         """Add *_ids fields to GET response"""
         data = super().to_representation(instance)
-        data['user_groups_ids'] = list(instance.user_groups.values_list('id', flat=True))
-        data['group_analysis_ids'] = list(instance.group_analysis_list.values_list('id', flat=True))
+        data['user_groups_ids'] = related_ids(instance.user_groups)
+        data['group_analysis_ids'] = related_ids(instance.group_analysis_list)
         return data
 
     def create(self, validated_data):
@@ -1600,6 +1629,10 @@ class DynamicFormEntrySerializer(serializers.ModelSerializer):
             "atr_number", "is_oracle_sample"
         ]
 
+    def _lookup_cache(self, name):
+        """Per-request memo shared by all rows serialized with this context."""
+        return self.context.setdefault(f"_entry_lookup_cache_{name}", {})
+
     def get_parent_sample_text_id(self, obj):
         if obj.parent_sample:
             return obj.parent_sample.sample_text_id
@@ -1626,17 +1659,9 @@ class DynamicFormEntrySerializer(serializers.ModelSerializer):
     def get_reports(self, obj):
         request = self.context.get("request")
 
-        reports = (
-            obj.generated_reports
-            .filter(
-                template__name__in=[
-                    "COA New",
-                    "ATR for FG & BLEND"
-                ]
-            )
-            .select_related("template")
-            .order_by("id")
-        )
+        reports = getattr(obj, "_prefetched_reports", None)
+        if reports is None:
+            reports = entry_reports_queryset().filter(sample=obj)
 
         return [
             {
@@ -1845,16 +1870,23 @@ class DynamicFormEntrySerializer(serializers.ModelSerializer):
                 # -------------------------
                 # LIST TYPE → return value only
                 # -------------------------
-                if field.field_property == "list" and field.list_ref:
+                if field.field_property == "list" and field.list_ref_id:
                     try:
                         # If raw_value is numeric → treat as Value ID
                         if isinstance(raw_value, int) or (isinstance(raw_value, str) and raw_value.isdigit()):
-                            value_obj = Value.objects.filter(
-                                id=int(raw_value),
-                                list=field.list_ref
-                            ).first()
+                            # Memoized per request: the same list values repeat
+                            # across rows of a list response.
+                            cache = self._lookup_cache("list_values")
+                            key = (field.list_ref_id, int(raw_value))
+                            if key not in cache:
+                                value_obj = Value.objects.filter(
+                                    id=key[1],
+                                    list_id=key[0]
+                                ).first()
+                                cache[key] = (value_obj is not None, value_obj.value if value_obj else None)
 
-                            formatted_data[field_name] = value_obj.value if value_obj else raw_value
+                            found, cached_value = cache[key]
+                            formatted_data[field_name] = cached_value if found else raw_value
                         else:
                             # Already a readable value (like "Grab")
                             formatted_data[field_name] = raw_value
@@ -1867,30 +1899,23 @@ class DynamicFormEntrySerializer(serializers.ModelSerializer):
                 # -------------------------
                 elif field.field_property == "link_to_table" and field.link_to_table:
                     try:
-                        from django.apps import apps
-
                         table_name = field.link_to_table.strip()
-                        model = None
-
-                        # Loop through all models to match db_table
-                        for app_config in apps.get_app_configs():
-                            for m in app_config.get_models():
-                                if m._meta.db_table == table_name:
-                                    model = m
-                                    break
-                            if model:
-                                break
+                        model = _model_for_table(table_name)
 
                         if not model:
                             formatted_data[field_name] = raw_value
                             continue
 
-                        obj = model.objects.filter(id=raw_value).first()
+                        # Memoized per request (same linked rows repeat across
+                        # rows of a list response).
+                        cache = self._lookup_cache("linked_objects")
+                        key = (table_name, raw_value)
+                        if key not in cache:
+                            obj = model.objects.filter(id=raw_value).first()
+                            cache[key] = (obj is not None, str(obj) if obj else None)
 
-                        if obj:
-                            formatted_data[field_name] = str(obj)
-                        else:
-                            formatted_data[field_name] = raw_value
+                        found, label = cache[key]
+                        formatted_data[field_name] = label if found else raw_value
 
                     except Exception:
                         formatted_data[field_name] = raw_value
@@ -1912,13 +1937,9 @@ class DynamicFormEntrySerializer(serializers.ModelSerializer):
         # ----------------------------------
         #   ANALYSES DATA (UNCHANGED LOGIC)
         # ----------------------------------
-        entry_analyses = models.DynamicFormEntryAnalysis.objects.filter(
-            entry=instance
-        ).prefetch_related(
-            "components",
-            "sample_components__component",
-            "analysis__attachments"
-        )
+        entry_analyses = getattr(instance, "_prefetched_entry_analyses", None)
+        if entry_analyses is None:
+            entry_analyses = entry_analyses_queryset().filter(entry=instance)
 
         analyses_data = []
 
@@ -1927,7 +1948,7 @@ class DynamicFormEntrySerializer(serializers.ModelSerializer):
 
             for sc in ea.sample_components.all():
                 components_data.append({
-                    "id": sc.component.id if sc.component else None,
+                    "id": sc.component_id,
                     "sample_id": sc.id,
                     "name": sc.name,
                     "unit": sc.unit.name if sc.unit else None,
@@ -2343,8 +2364,8 @@ class RequestFormSerializer(serializers.ModelSerializer):
     def to_representation(self, instance):
         """Add *_ids to GET response"""
         data = super().to_representation(instance)
-        data['user_groups_ids'] = list(instance.user_groups.values_list('id', flat=True))
-        data['sample_form_ids'] = list(instance.sample_form.values_list('id', flat=True))
+        data['user_groups_ids'] = related_ids(instance.user_groups)
+        data['sample_form_ids'] = related_ids(instance.sample_form)
         return data
 
     def create(self, validated_data):
@@ -2519,9 +2540,11 @@ class DynamicRequestEntrySerializer(serializers.ModelSerializer):
         ]
 
     def get_request_form_attachments(self, obj):
-        attachments = obj.attachments.filter(
-            entry=obj, field__field_property="attachment"
-        )
+        attachments = getattr(obj, "_prefetched_field_attachments", None)
+        if attachments is None:
+            attachments = obj.attachments.filter(
+                entry=obj, field__field_property="attachment"
+            )
         return DynamicRequestAttachmentSerializer(
             attachments, many=True, context=self.context
         ).data
@@ -2530,7 +2553,9 @@ class DynamicRequestEntrySerializer(serializers.ModelSerializer):
         sample_list = obj.data.get("sample_forms", [])
         sample_ids = [entry.get("id") for entry in sample_list if "id" in entry]
 
-        entries = models.DynamicFormEntry.objects.filter(id__in=sample_ids)
+        entries = optimize_entry_queryset(
+            models.DynamicFormEntry.objects.filter(id__in=sample_ids)
+        )
         return DynamicFormEntrySerializer(
             entries, many=True, context=self.context
         ).data
@@ -2604,6 +2629,7 @@ class ProductSerializer(serializers.ModelSerializer):
             "user_groups",
             "user_groups_ids",
             "document_code",
+            "specification_number",
             "erp_code",
             "analyses_data",
             "product_type",
@@ -2810,7 +2836,7 @@ class ProductSerializer(serializers.ModelSerializer):
         data = super().to_representation(instance)
 
         data["user_groups_ids"] = list(
-            instance.user_groups.values_list("id", flat=True)
+            related_ids(instance.user_groups)
         )
 
         analyses_output = []
@@ -2829,11 +2855,11 @@ class ProductSerializer(serializers.ModelSerializer):
                     "display_order": pa.display_order,
 
                     "component_ids": list(
-                        pa.sample_components.values_list("component_id", flat=True)
+                        [sc.component_id for sc in pa.sample_components.all()]
                     ),
 
                     "sample_component_ids": list(
-                        pa.sample_components.values_list("id", flat=True)
+                        related_ids(pa.sample_components)
                     )
                 })
 
@@ -3332,8 +3358,12 @@ class IncomingMaterialSampleInspectionSerializer(serializers.ModelSerializer):
         if not unit_value:
             return None
 
-        unit = models.Unit.objects.filter(name__iexact=unit_value).first()
-        return unit.name if unit else unit_value
+        # Memoized per request: list responses repeat the same few units.
+        cache = self.context.setdefault("_inspection_unit_name_cache", {})
+        if unit_value not in cache:
+            unit = models.Unit.objects.filter(name__iexact=unit_value).first()
+            cache[unit_value] = unit.name if unit else unit_value
+        return cache[unit_value]
 
 
     def get_generated_report_url(self, obj):
@@ -3359,11 +3389,19 @@ class IncomingMaterialSampleInspectionSerializer(serializers.ModelSerializer):
         return obj.qc_label_url
 
     def get_sample_created(self, obj):
+        prefetched = getattr(obj, "_prefetched_sample_ids", None)
+        if prefetched is not None:
+            return bool(prefetched)
         return models.DynamicFormEntry.objects.filter(
             inspection=obj
         ).exists()
 
     def get_sample_id(self, obj):
+        prefetched = getattr(obj, "_prefetched_sample_ids", None)
+        if prefetched is not None:
+            # Same ordering as DynamicFormEntry's default (-id) -> .first()
+            return prefetched[0].id if prefetched else None
+
         sample = models.DynamicFormEntry.objects.filter(
             inspection=obj
         ).first()

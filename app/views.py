@@ -73,6 +73,20 @@ import time as time_module
 from app.notification import create_sample_logged_notification, create_sample_completed_notification, create_out_of_specs_notification
 from app.excel_export import ExcelExportMixin
 from app.activity import log_activity
+from app.query_optimizations import (
+    ReadOptimizedViewSetMixin,
+    analysis_prefetches,
+    consumptions_prefetch,
+    inspection_samples_prefetch,
+    optimize_entry_queryset,
+    product_sampling_grades_prefetch,
+    request_field_attachments_prefetch,
+    sample_component_parameters_prefetch,
+    sample_form_prefetches,
+    stocks_with_consumptions_prefetch,
+    user_groups_with_users,
+    user_trainings_prefetch,
+)
 
 
 def get_config(key, default=None):
@@ -176,7 +190,7 @@ class LoginView(views.APIView):
                     action="login_2fa_pending",
                     model_name="User",
                     object_id=user_auth.id,
-                    description=f"{user_auth} passed password check, awaiting 2FA",
+                    description=f"{user_auth.name} passed password check, awaiting 2FA",
                 )
 
                 return Response(
@@ -199,7 +213,7 @@ class LoginView(views.APIView):
                 action="login",
                 model_name="User",
                 object_id=user_auth.id,
-                description=f"{user_auth} logged in",
+                description=f"{user_auth.name} logged in",
             )
 
             user_data = UserSerializer(
@@ -613,7 +627,10 @@ class TwoFactorDisableView(APIView):
 
 #         return Response({"error": "Invalid step"}, status=400)
 
-class UserViewSet(TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
+class UserViewSet(ReadOptimizedViewSetMixin, TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
+    def get_read_prefetches(self):
+        return ["groups", "user_permissions", "user_groups", "roles__permissions", "roles__users"]
+
     serializer_class = UserSerializer
     permission_classes = [IsAuthenticated,HasModulePermission]
     # filter_backends = [SearchFilter, DjangoFilterBackend, GenericSearchFilter]
@@ -786,7 +803,10 @@ class AnalysisAttachmentViewSet(TrackUserMixin,viewsets.ModelViewSet):
         return Response(attachments, status=status.HTTP_201_CREATED)
 
 
-class AnalysisViewSet(TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
+class AnalysisViewSet(ReadOptimizedViewSetMixin, TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
+    def get_read_prefetches(self):
+        return analysis_prefetches()
+
     queryset = models.Analysis.objects.all()
     serializer_class = AnalysisSerializer
     permission_classes = [IsAuthenticated, HasModulePermission]
@@ -852,7 +872,10 @@ class CustomFunctionViewSet(TrackUserMixin,viewsets.ModelViewSet, ExcelExportMix
         return super().create(request, *args, **kwargs)
 
 
-class InstrumentViewSet(TrackUserMixin,viewsets.ModelViewSet, ExcelExportMixin):
+class InstrumentViewSet(ReadOptimizedViewSetMixin, TrackUserMixin,viewsets.ModelViewSet, ExcelExportMixin):
+    def get_read_prefetches(self):
+        return ["history", *user_groups_with_users()]
+
     queryset = models.Instrument.objects.all()
     serializer_class = InstrumentSerializer
     permission_classes = [IsAuthenticated,HasModulePermission]
@@ -880,7 +903,11 @@ class InstrumentHistoryViewSet(TrackUserMixin,viewsets.ModelViewSet):
     filter_backends = [GenericSearchFilter]
 
 
-class InventoryViewSet(TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
+class InventoryViewSet(ReadOptimizedViewSetMixin, TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
+    read_select_related = ('unit',)
+    def get_read_prefetches(self):
+        return [*user_groups_with_users(), stocks_with_consumptions_prefetch()]
+
     queryset = models.Inventory.objects.all()
     serializer_class = InventorySerializer
     permission_classes = [IsAuthenticated, HasModulePermission]
@@ -979,11 +1006,11 @@ class InventoryViewSet(TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
         except models.Inventory.DoesNotExist:
             return Response({"error": "Inventory not found"}, status=404)
 
-        stocks = inventory.stocks.all()  # Get all related stocks
+        stocks = inventory.stocks.prefetch_related(consumptions_prefetch())  # Get all related stocks
         stock_data = StockSerializer(stocks, many=True).data
 
         # Optional: include consumption history for these stocks
-        consumptions = models.StockConsumption.objects.filter(stock__inventory=inventory).order_by("-created_at")
+        consumptions = models.StockConsumption.objects.filter(stock__inventory=inventory).select_related("consumed_by").order_by("-created_at")
         consumption_data = StockConsumptionSerializer(consumptions, many=True).data
 
         return Response({
@@ -995,14 +1022,20 @@ class InventoryViewSet(TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
         }, status=status.HTTP_200_OK)
 
 
-class StockViewSet(TrackUserMixin,viewsets.ModelViewSet):
+class StockViewSet(ReadOptimizedViewSetMixin, TrackUserMixin,viewsets.ModelViewSet):
+    def get_read_prefetches(self):
+        return [consumptions_prefetch()]
+
     queryset = models.Stock.objects.all()
     serializer_class = StockSerializer
     permission_classes = [IsAuthenticated,HasModulePermission]
     filter_backends = [GenericSearchFilter]
 
 
-class UnitViewSet(TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
+class UnitViewSet(ReadOptimizedViewSetMixin, TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
+    def get_read_prefetches(self):
+        return ["user_groups"]
+
     queryset = models.Unit.objects.all()
     serializer_class = UnitSerializer
     permission_classes = [IsAuthenticated, HasModulePermission]
@@ -1065,7 +1098,10 @@ class CustomerViewSet(TrackUserMixin,viewsets.ModelViewSet, ExcelExportMixin):
         return Response(data, status=status.HTTP_200_OK)
 
 
-class ListViewSet(TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
+class ListViewSet(ReadOptimizedViewSetMixin, TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
+    def get_read_prefetches(self):
+        return ["values", *user_groups_with_users()]
+
     queryset = models.List.objects.all()
     serializer_class = ListSerializer
     permission_classes = [IsAuthenticated, HasModulePermission]
@@ -1092,7 +1128,10 @@ class ValueViewSet(TrackUserMixin,viewsets.ModelViewSet):
     filter_backends = [GenericSearchFilter]
 
 
-class UserGroupViewSet(TrackUserMixin,viewsets.ModelViewSet, ExcelExportMixin):
+class UserGroupViewSet(ReadOptimizedViewSetMixin, TrackUserMixin,viewsets.ModelViewSet, ExcelExportMixin):
+    def get_read_prefetches(self):
+        return ["users"]
+
     queryset = models.UserGroup.objects.all()
     serializer_class = UserGroupSerializer
     permission_classes = [IsAuthenticated,HasModulePermission]
@@ -1100,7 +1139,10 @@ class UserGroupViewSet(TrackUserMixin,viewsets.ModelViewSet, ExcelExportMixin):
     pagination_class = CustomPageNumberPagination
 
 
-class TestMethodViewSet(TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
+class TestMethodViewSet(ReadOptimizedViewSetMixin, TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
+    def get_read_prefetches(self):
+        return user_groups_with_users()
+
     queryset = models.TestMethod.objects.all()
     serializer_class = TestMethodSerializer
     permission_classes = [IsAuthenticated,HasModulePermission]
@@ -1120,14 +1162,21 @@ class TestMethodViewSet(TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin)
         ).distinct()
 
     
-class ComponentViewSet(TrackUserMixin,viewsets.ModelViewSet):
+class ComponentViewSet(ReadOptimizedViewSetMixin, TrackUserMixin,viewsets.ModelViewSet):
+    read_select_related = ('unit', 'listname', 'custom_function')
+    def get_read_prefetches(self):
+        return ["function_parameters__mapped_component"]
+
     queryset = models.Component.objects.all()
     serializer_class = ComponentSerializer
     permission_classes = [IsAuthenticated,HasModulePermission]
     filter_backends = [GenericSearchFilter]
 
 
-class SampleFormViewSet(TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
+class SampleFormViewSet(ReadOptimizedViewSetMixin, TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
+    def get_read_prefetches(self):
+        return sample_form_prefetches()
+
     queryset = models.SampleForm.objects.all()
     serializer_class = SampleFormSerializer
     permission_classes = [IsAuthenticated, HasModulePermission]
@@ -1500,7 +1549,10 @@ class SampleFormSubmitView(APIView):
 
 from django.db.models import Q
 from .utility import generate_report
-class DynamicSampleFormEntryViewSet(viewsets.ModelViewSet, ExcelExportMixin):
+class DynamicSampleFormEntryViewSet(ReadOptimizedViewSetMixin, viewsets.ModelViewSet, ExcelExportMixin):
+    def optimize_read_queryset(self, queryset):
+        return optimize_entry_queryset(queryset)
+
     queryset = models.DynamicFormEntry.objects.all().order_by("-created_at")
     serializer_class = DynamicFormEntrySerializer
     permission_classes = [IsAuthenticated, HasModulePermission]
@@ -2076,11 +2128,11 @@ class DynamicSampleFormEntryViewSet(viewsets.ModelViewSet, ExcelExportMixin):
             if new_status == "release":
 
                 report_templates = models.QueryReportTemplate.objects.filter(
-                    name__in=["COA New", "ATR for FG & BLEND"]
+                    name__in=["COA New", "ATR for Packaging Material"]
                 )
 
                 template_order = {
-                    "ATR for FG & BLEND": 1,
+                    "ATR for Packaging Material": 1,
                     "COA New": 2,
                 }
 
@@ -2303,7 +2355,11 @@ class DynamicFormAttachmentViewSet(TrackUserMixin,viewsets.ModelViewSet):
         return Response(attachments, status=status.HTTP_201_CREATED)
 
 
-class SampleComponentViewSet(viewsets.ModelViewSet):
+class SampleComponentViewSet(ReadOptimizedViewSetMixin, viewsets.ModelViewSet):
+    read_select_related = ('component__listname', 'unit', 'custom_function')
+    def get_read_prefetches(self):
+        return [sample_component_parameters_prefetch()]
+
     queryset = models.SampleComponent.objects.all()
     serializer_class = SampleComponentSerializer
     permission_classes = [IsAuthenticated]
@@ -2313,7 +2369,10 @@ class SampleComponentViewSet(viewsets.ModelViewSet):
         return super().partial_update(request, *args, **kwargs)
 
 
-class RequestFormViewSet(TrackUserMixin,viewsets.ModelViewSet, ExcelExportMixin):
+class RequestFormViewSet(ReadOptimizedViewSetMixin, TrackUserMixin,viewsets.ModelViewSet, ExcelExportMixin):
+    def get_read_prefetches(self):
+        return ["fields", *user_groups_with_users(), "sample_form", *sample_form_prefetches("sample_form__")]
+
     queryset = models.RequestForm.objects.all()
     serializer_class = RequestFormSerializer
     permission_classes = [IsAuthenticated,HasModulePermission]
@@ -2600,7 +2659,11 @@ class RequestFormSubmitView(TrackUserMixin,APIView):
         return Response(serializer.data, status=status.HTTP_201_CREATED)
 
 
-class DynamicRequestFormEntryViewSet(TrackUserMixin,viewsets.ModelViewSet, ExcelExportMixin):
+class DynamicRequestFormEntryViewSet(ReadOptimizedViewSetMixin, TrackUserMixin,viewsets.ModelViewSet, ExcelExportMixin):
+    read_select_related = ('request_form', 'logged_by', 'analyst')
+    def get_read_prefetches(self):
+        return [request_field_attachments_prefetch()]
+
     queryset = models.DynamicRequestEntry.objects.all().order_by("-created_at")
     serializer_class = DynamicRequestEntrySerializer
     permission_classes = [IsAuthenticated, HasModulePermission]
@@ -2899,7 +2962,10 @@ class GradeViewSet(viewsets.ModelViewSet):
     serializer_class = GradeSerializer
     permission_classes = [IsAuthenticated, HasModulePermission]
 
-class ProductViewSet(TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
+class ProductViewSet(ReadOptimizedViewSetMixin, TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
+    def get_read_prefetches(self):
+        return [*user_groups_with_users(), product_sampling_grades_prefetch()]
+
     queryset = models.Product.objects.all()
     serializer_class = ProductSerializer
     permission_classes = [IsAuthenticated, HasModulePermission]
@@ -2938,7 +3004,10 @@ class ProductViewSet(TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
 
         return super().destroy(request, *args, **kwargs)
 
-class RoleViewSet(TrackUserMixin,viewsets.ModelViewSet, ExcelExportMixin):
+class RoleViewSet(ReadOptimizedViewSetMixin, TrackUserMixin,viewsets.ModelViewSet, ExcelExportMixin):
+    def get_read_prefetches(self):
+        return ["permissions", "users"]
+
     queryset = models.Role.objects.all()
     serializer_class = RoleSerializer
     filter_backends = [GenericSearchFilter]
@@ -3209,8 +3278,18 @@ class EntryAnalysesSchemaView(APIView):
         entry_analyses = models.DynamicFormEntryAnalysis.objects.filter(
             entry=entry
         ).select_related("analysis").prefetch_related(
-            "sample_components__component"
+            "sample_components__component__listname__values",
+            "sample_components__unit",
         )
+
+        # All results of this entry in one query. ComponentResult has no
+        # default ordering, so .first() per component meant "lowest id":
+        # keep the first one per sample_component when iterating by id.
+        results_by_sc = {}
+        for r in models.ComponentResult.objects.filter(entry=entry).prefetch_related(
+            "documents"
+        ).order_by("id"):
+            results_by_sc.setdefault(r.sample_component_id, r)
 
         for ea in entry_analyses:
             comps = []
@@ -3222,20 +3301,17 @@ class EntryAnalysesSchemaView(APIView):
                 choices = None
 
                 if comp.type and comp.type.lower() == "list" and comp.listname:
-                    choices = list(
-                        comp.listname.values.values_list("value", flat=True)
-                    )
+                    choices = [v.value for v in comp.listname.values.all()]
 
                 # Get result if exists
-                result = models.ComponentResult.objects.filter(
-                    entry=entry,
-                    sample_component=sc
-                ).first()
+                result = results_by_sc.get(sc.id)
 
                 document_url = None
 
                 if result:
-                    result_document = result.documents.first()
+                    # documents are ordered by -created_at (model Meta)
+                    result_documents = result.documents.all()
+                    result_document = result_documents[0] if result_documents else None
 
                     if result_document and result_document.document:
                         document_url = request.build_absolute_uri(
@@ -3277,7 +3353,7 @@ class EntryAnalysesSchemaView(APIView):
                 any_result_entered = False
                 all_authorized = True
                 for sc in components:
-                    r = models.ComponentResult.objects.filter(entry=entry, sample_component=sc).first()
+                    r = results_by_sc.get(sc.id)
                     if not r or r.value in [None, ""]:
                         all_authorized = False
                     else:
@@ -3504,35 +3580,35 @@ class AnalysisResultSubmitView(TrackUserMixin, APIView):
                 valid_prep_found = False
                 invalid_preps = []
 
-                for prep in preps:
-                    # latest report
-                    latest_report = prep.reports.order_by('-created_at').first()
+                # for prep in preps:
+                #     # latest report
+                #     latest_report = prep.reports.order_by('-created_at').first()
 
-                    if not latest_report:
-                        invalid_preps.append({
-                            "prep_id": prep.prep_id,
-                            "reason": "no report"
-                        })
-                        continue
+                #     if not latest_report:
+                #         invalid_preps.append({
+                #             "prep_id": prep.prep_id,
+                #             "reason": "no report"
+                #         })
+                #         continue
 
-                    if latest_report.expiry_date and latest_report.expiry_date >= today:
-                        valid_prep_found = True
-                        break
-                    else:
-                        invalid_preps.append({
-                            "prep_id": prep.prep_id,
-                            "reason": "expired"
-                        })
+                #     if latest_report.expiry_date and latest_report.expiry_date >= today:
+                #         valid_prep_found = True
+                #         break
+                #     else:
+                #         invalid_preps.append({
+                #             "prep_id": prep.prep_id,
+                #             "reason": "expired"
+                #         })
 
-                # ❌ if ALL invalid
-                if not valid_prep_found:
-                    return Response(
-                        {
-                            "error": "Cannot save results: All associated preparations are invalid.",
-                            "details": invalid_preps
-                        },
-                        status=status.HTTP_400_BAD_REQUEST
-                    )
+                #  if ALL invalid
+                # if not valid_prep_found:
+                #     return Response(
+                #         {
+                #             "error": "Cannot save results: All associated preparations are invalid.",
+                #             "details": invalid_preps
+                #         },
+                #         status=status.HTTP_400_BAD_REQUEST
+                #     )
 
             # ---------------------------
             #  Instrument Status Check
@@ -4039,7 +4115,8 @@ class MultiDynamicReportSchemaView(APIView):
         return Response({"reports": report_schemas})
 
 
-class ActivityViewSet(viewsets.ModelViewSet, ExcelExportMixin):
+class ActivityViewSet(ReadOptimizedViewSetMixin, viewsets.ModelViewSet, ExcelExportMixin):
+    read_select_related = ('user',)
     queryset = models.Activity.objects.all().order_by("-created_at")
     serializer_class = ActivitySerializer
     permission_classes = [IsAuthenticated, HasModulePermission]
@@ -4579,18 +4656,34 @@ class AnalyticsAPIView(APIView):
             product_types = [pt.strip() for pt in product_type.split(",") if pt.strip()]
             if product_types:
                 filtered_entries = []
-                for entry in entries_qs:
-                    form = entry.form
+                # Per-request memos: forms and products repeat across entries.
+                link_fields_by_form = {}
+                product_type_by_id = {}
+                _missing = object()
+                for entry in entries_qs.only("id", "form_id", "data"):
                     include_entry = False
-                    for pf in form.fields.filter(field_property="link_to_table"):
+                    if entry.form_id not in link_fields_by_form:
+                        link_fields_by_form[entry.form_id] = list(
+                            models.SampleField.objects.filter(
+                                sample_form_id=entry.form_id,
+                                field_property="link_to_table",
+                            )
+                        )
+                    for pf in link_fields_by_form[entry.form_id]:
                         value = entry.data.get(pf.field_name)
                         if value is not None:
                             values = value if isinstance(value, list) else [value]
                             for v in values:
                                 try:
                                     product_id = int(v)
-                                    product_obj = models.Product.objects.get(id=product_id)
-                                    if product_obj.product_type in product_types:
+                                    if product_id not in product_type_by_id:
+                                        product_obj = models.Product.objects.filter(id=product_id).first()
+                                        product_type_by_id[product_id] = (
+                                            product_obj.product_type if product_obj else _missing
+                                        )
+                                    if product_type_by_id[product_id] is _missing:
+                                        raise models.Product.DoesNotExist
+                                    if product_type_by_id[product_id] in product_types:
                                         include_entry = True
                                         break
                                 except (ValueError, models.Product.DoesNotExist):
@@ -5933,7 +6026,8 @@ class DynamicFormEntryQCReportPDFView(APIView):
         return response
 
         
-class GeneratedReportViewSet(viewsets.ModelViewSet, ExcelExportMixin):
+class GeneratedReportViewSet(ReadOptimizedViewSetMixin, viewsets.ModelViewSet, ExcelExportMixin):
+    read_select_related = ('sample', 'template')
     """
     API endpoint to view or edit generated reports
     """
@@ -5999,7 +6093,10 @@ class InvestigationViewSet(viewsets.ModelViewSet, ExcelExportMixin):
 
 
 
-class PreparationViewSet(viewsets.ModelViewSet, ExcelExportMixin):
+class PreparationViewSet(ReadOptimizedViewSetMixin, viewsets.ModelViewSet, ExcelExportMixin):
+    def get_read_prefetches(self):
+        return ["reports", "attachments"]
+
     queryset = models.Preparation.objects.all().order_by("-created_at")
     serializer_class = PreparationSerializer
     permission_classes = [IsAuthenticated, HasModulePermission]
@@ -6198,7 +6295,10 @@ class PreparationLabelPDFView(APIView):
 
         return response
 
-class TrainingViewSet(viewsets.ModelViewSet, ExcelExportMixin):
+class TrainingViewSet(ReadOptimizedViewSetMixin, viewsets.ModelViewSet, ExcelExportMixin):
+    def get_read_prefetches(self):
+        return ["analyses", user_trainings_prefetch()]
+
     queryset = models.Training.objects.all()
     serializer_class = TrainingSerializer
     permission_classes = [IsAuthenticated, HasModulePermission]
@@ -6230,7 +6330,11 @@ class DocumentUploadView(APIView):
 
 
 import traceback
-class IncomingMaterialSampleInspectionViewSet(viewsets.ModelViewSet, ExcelExportMixin):
+class IncomingMaterialSampleInspectionViewSet(ReadOptimizedViewSetMixin, viewsets.ModelViewSet, ExcelExportMixin):
+    read_select_related = ('material',)
+    def get_read_prefetches(self):
+        return [inspection_samples_prefetch()]
+
     queryset = models.IncomingMaterialSampleInspection.objects.all()
     serializer_class = IncomingMaterialSampleInspectionSerializer
     pagination_class = CustomPageNumberPagination

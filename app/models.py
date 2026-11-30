@@ -610,6 +610,11 @@ class Product(BaseModel):
         null=True,
         blank=True
     )
+    specification_number = models.CharField(
+        max_length=25,
+        null=True,
+        blank=True
+    )
 
     erp_code = models.CharField(
         max_length=100,
