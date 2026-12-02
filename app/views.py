@@ -70,7 +70,7 @@ from django.contrib.sessions.models import Session
 from django.db.utils import NotSupportedError
 from app.utility import process_inspection, generate_ims_report
 import time as time_module
-from app.notification import create_sample_logged_notification, create_sample_completed_notification, create_out_of_specs_notification
+from app.notification import create_sample_logged_notification, create_sample_completed_notification, create_out_of_specs_notification, send_sample_released_email, create_inspection_updated_notification, create_inspection_deleted_notification
 from app.excel_export import ExcelExportMixin
 from app.activity import log_activity
 from app.query_optimizations import (
@@ -2186,6 +2186,13 @@ class DynamicSampleFormEntryViewSet(ReadOptimizedViewSetMixin, viewsets.ModelVie
                     new_status,
                     user
                 )
+
+            # EMAIL ALL USERS THE FINAL COA ON RELEASE
+            if new_status == "release":
+                try:
+                    send_sample_released_email(entry)
+                except Exception as e:
+                    print(f"[RELEASE EMAIL ERROR] Entry: {entry.id}, Error: {str(e)}")
 
             # CREATE INVESTIGATION IF REJECTED
             if new_status == "rejected":
@@ -6359,6 +6366,11 @@ class IncomingMaterialSampleInspectionViewSet(ReadOptimizedViewSetMixin, viewset
             inspection,
             self.request
         )
+        create_inspection_updated_notification(inspection, self.request.user)
+
+    def perform_destroy(self, instance):
+        create_inspection_deleted_notification(instance, self.request.user)
+        instance.delete()
 
 
     @action(detail=True, methods=["post"], url_path="approve")

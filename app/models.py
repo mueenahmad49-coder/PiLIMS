@@ -1379,6 +1379,8 @@ class Notification(models.Model):
         ("sample_logged", "Sample Logged"),
         ("sample_completed", "Sample Completed"),
         ("out_of_specs", "Results Out of Specs"),
+        ("inspection_updated", "Inspection Updated"),
+        ("inspection_deleted", "Inspection Deleted"),
     ]
 
     AUDIENCE_CHOICES = [
