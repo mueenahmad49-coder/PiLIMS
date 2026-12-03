@@ -117,17 +117,79 @@ def paginate_queryset(request, view, queryset, serializer_class):
 
 
 
-def create_entry_analyses(entry, analysis_ids, product_id=None):
+def _create_default_analysis_components(entry_analysis, analysis):
     from app import models
+
+    components = list(
+        analysis.components
+        .select_related("unit", "custom_function")
+        .prefetch_related("function_parameters")
+    )
+    entry_analysis.components.add(*components)
+
+    component_to_sample_component = {}
+    for component in components:
+        sample_component, _ = models.SampleComponent.objects.get_or_create(
+            entry_analysis=entry_analysis,
+            component=component,
+            defaults={
+                "type": "Numeric" if component.calculated else component.type,
+                "name": component.name,
+                "unit": component.unit,
+                "minimum": component.minimum,
+                "maximum": component.maximum,
+                "decimal_places": component.decimal_places,
+                "rounding": component.rounding,
+                "spec_limits": component.spec_limits,
+                "description": component.description,
+                "optional": component.optional,
+                "calculated": component.calculated,
+                "custom_function": component.custom_function,
+                "acceptance_criteria": component.acceptance_criteria,
+                "default_result": component.default_result,
+            },
+        )
+        component_to_sample_component[component.id] = sample_component
+
+    for component in components:
+        if not component.calculated:
+            continue
+
+        sample_component = component_to_sample_component[component.id]
+        for parameter in component.function_parameters.all():
+            mapped_sample_component = component_to_sample_component.get(
+                parameter.mapped_component_id
+            )
+            if mapped_sample_component:
+                models.SampleComponentFunctionParameter.objects.get_or_create(
+                    sample_component=sample_component,
+                    parameter=parameter.parameter,
+                    defaults={
+                        "mapped_sample_component": mapped_sample_component
+                    },
+                )
+
+
+def create_entry_analyses(
+    entry,
+    analysis_ids,
+    product_id=None,
+    default_component_analysis_ids=None,
+):
+    from app import models
+
+    default_component_analysis_ids = set(default_component_analysis_ids or ())
 
     if not product_id:
         for analysis in models.Analysis.objects.filter(
             id__in=analysis_ids
         ):
-            models.DynamicFormEntryAnalysis.objects.get_or_create(
+            entry_analysis, _ = models.DynamicFormEntryAnalysis.objects.get_or_create(
                 entry=entry,
                 analysis=analysis
             )
+            if analysis.id in default_component_analysis_ids:
+                _create_default_analysis_components(entry_analysis, analysis)
         return
 
     # Get analyses in product display order
@@ -240,7 +302,81 @@ def create_entry_analyses(entry, analysis_ids, product_id=None):
                         "mapped_sample_component": mapped_sc
                     }
                 )
+
+    for analysis in models.Analysis.objects.filter(
+        id__in=default_component_analysis_ids
+    ):
+        entry_analysis, _ = models.DynamicFormEntryAnalysis.objects.get_or_create(
+            entry=entry,
+            analysis=analysis,
+        )
+        _create_default_analysis_components(entry_analysis, analysis)
              
+
+def get_packaging_material_grammage_analysis_ids(product_type, product_id=None):
+    from app import models
+
+    if product_type in (None, ""):
+        return set()
+
+    product_type = str(product_type).strip()
+    if product_type.isdigit():
+        product_type = (
+            models.Value.objects
+            .filter(pk=int(product_type))
+            .values_list("value", flat=True)
+            .first()
+            or product_type
+        )
+
+    product_type_code = product_type.upper().replace(" ", "_")
+    if product_type_code not in {
+        "PACKAGING_MATERIAL",
+        "PACKAGING_MATERIALS",
+    }:
+        return set()
+
+    grammage_analyses = list(
+        models.Analysis.objects
+        .filter(name__icontains="grammage")
+        .values_list("id", "name")
+    )
+    grammage_analysis_ids = {
+        analysis_id for analysis_id, _ in grammage_analyses
+    }
+    if product_id and models.ProductSamplingGradeAnalysis.objects.filter(
+        product_sampling_grade__product_id=product_id,
+        analysis_id__in=grammage_analysis_ids,
+    ).exists():
+        return set()
+
+    if not product_id:
+        return grammage_analysis_ids
+
+    product_name = (
+        models.Product.objects
+        .filter(pk=product_id)
+        .values_list("name", flat=True)
+        .first()
+        or ""
+    )
+    linked_analysis_names = models.ProductSamplingGradeAnalysis.objects.filter(
+        product_sampling_grade__product_id=product_id
+    ).values_list("analysis__name", flat=True)
+    product_context = " ".join(
+        [product_name, *linked_analysis_names]
+    ).casefold()
+
+    matching_analysis_ids = set()
+    for analysis_id, analysis_name in grammage_analyses:
+        descriptor = analysis_name.casefold().split(
+            "grammage", 1
+        )[-1].strip(" -_")
+        if descriptor and descriptor in product_context:
+            matching_analysis_ids.add(analysis_id)
+
+    return matching_analysis_ids or grammage_analysis_ids
+
 
 # def create_entry_analyses(entry, analysis_ids):
 #     from app import models
@@ -1296,6 +1432,17 @@ def create_sample_from_inspection(inspection, user):
                 clean_data[field.field_name] = None
 
         apply_auto_fill(sample_form.fields.all(), clean_data)
+        product_type = inspection.material_type
+        if product_type in (None, "") and product:
+            product_type = product.product_type
+        packaging_grammage_analysis_ids = (
+            get_packaging_material_grammage_analysis_ids(
+                product_type,
+                product_id=product_id,
+            )
+        )
+        auto_analysis_ids.update(packaging_grammage_analysis_ids)
+
         entry.data = clean_data
         entry.save()
 
@@ -1309,7 +1456,8 @@ def create_sample_from_inspection(inspection, user):
             create_entry_analyses(
                 entry,
                 auto_analysis_ids,
-                product_id
+                product_id,
+                default_component_analysis_ids=packaging_grammage_analysis_ids,
             )
 
         return entry.id

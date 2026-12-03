@@ -16,9 +16,18 @@ from app import models
 # Viewset actions that only read and serialize objects.
 READ_ACTIONS = {"list", "retrieve", "export_excel"}
 
-# Templates whose reports are shown on the sample list (see
-# DynamicFormEntrySerializer.get_reports).
-ENTRY_REPORT_TEMPLATES = ["COA New", "ATR for Packaging Material"]
+# Templates generated on release, in generation order. Keep the report
+# serializer's prefetch filter in sync so each generated ATR is linked.
+RELEASE_REPORT_TEMPLATES_BY_PRODUCT_TYPE = {
+    "FINISHED_GOODS": ("ATR for FG & BLEND", "COA New"),
+    "BLEND": ("ATR for FG & BLEND", "COA New"),
+    "PACKAGING_MATERIALS": ("ATR for Packaging Material", "COA New"),
+}
+ENTRY_REPORT_TEMPLATES = sorted({
+    template_name
+    for template_names in RELEASE_REPORT_TEMPLATES_BY_PRODUCT_TYPE.values()
+    for template_name in template_names
+})
 
 
 def user_groups_with_users(prefix=""):

@@ -42,7 +42,13 @@ import tempfile
 import os,base64
 from django.db.models import Count, Sum, Avg, Q, F, ExpressionWrapper, DurationField
 from .filters import GenericSearchFilter, GenericAdvancedSearchFilter
-from .utility import create_entry_analyses,update_status_with_history, apply_auto_fill, AUTO_FILL_TYPES
+from .utility import (
+    create_entry_analyses,
+    get_packaging_material_grammage_analysis_ids,
+    update_status_with_history,
+    apply_auto_fill,
+    AUTO_FILL_TYPES,
+)
 
 from app.serializers import ComponentResultSerializer
 from app.user_limit import check_user_limit, check_concurrent_user_limit
@@ -74,6 +80,7 @@ from app.notification import create_sample_logged_notification, create_sample_co
 from app.excel_export import ExcelExportMixin
 from app.activity import log_activity
 from app.query_optimizations import (
+    RELEASE_REPORT_TEMPLATES_BY_PRODUCT_TYPE,
     ReadOptimizedViewSetMixin,
     analysis_prefetches,
     consumptions_prefetch,
@@ -1497,6 +1504,21 @@ class SampleFormSubmitView(APIView):
 
             # Apply auto-fill rules defined on the form's fields
             apply_auto_fill(form_fields, clean_data)
+            product_type = clean_data.get("Product Type")
+            if product_type in (None, "") and product_id:
+                product_type = (
+                    models.Product.objects
+                    .filter(pk=product_id)
+                    .values_list("product_type", flat=True)
+                    .first()
+                )
+            packaging_grammage_analysis_ids = (
+                get_packaging_material_grammage_analysis_ids(
+                    product_type,
+                    product_id=product_id,
+                )
+            )
+            auto_analysis_ids.update(packaging_grammage_analysis_ids)
 
             # ----------------------------------
             #  MANUAL + AUTO ANALYSES (DB ONLY)
@@ -1511,7 +1533,12 @@ class SampleFormSubmitView(APIView):
                     models.Analysis.objects.filter(id__in=final_analysis_ids)
                 )
 
-                create_entry_analyses(entry, final_analysis_ids, product_id)
+                create_entry_analyses(
+                    entry,
+                    final_analysis_ids,
+                    product_id,
+                    default_component_analysis_ids=packaging_grammage_analysis_ids,
+                )
 
             # ----------------------------------
             #  SAVE ENTRY DATA (RESPONSE SAME)
@@ -2126,14 +2153,17 @@ class DynamicSampleFormEntryViewSet(ReadOptimizedViewSetMixin, viewsets.ModelVie
             # RELEASE / REPORT GENERATION
             # -----------------------------
             if new_status == "release":
-
+                product_type = self._resolve_product_type_code(entry)
+                template_names = RELEASE_REPORT_TEMPLATES_BY_PRODUCT_TYPE.get(
+                    product_type,
+                    RELEASE_REPORT_TEMPLATES_BY_PRODUCT_TYPE["PACKAGING_MATERIALS"],
+                )
                 report_templates = models.QueryReportTemplate.objects.filter(
-                    name__in=["COA New", "ATR for Packaging Material"]
+                    name__in=template_names
                 )
 
                 template_order = {
-                    "ATR for Packaging Material": 1,
-                    "COA New": 2,
+                    name: index for index, name in enumerate(template_names)
                 }
 
                 report_templates = sorted(
@@ -6060,7 +6090,33 @@ class InvestigationViewSet(viewsets.ModelViewSet, ExcelExportMixin):
         if sample_id:
             qs = qs.filter(sample_id=sample_id)
         return qs
-    
+
+    # -----------------------------
+    # Accept / Not Accept Investigation
+    # -----------------------------
+    @action(detail=True, methods=["post"])
+    def accept(self, request, pk=None):
+        """
+        POST /api/investigations/{id}/accept/
+        Body: {"is_accepted": true|false, "remarks": "optional"}
+        Records whether the investigation was accepted, by whom and when.
+        """
+        investigation = self.get_object()
+
+        is_accepted = request.data.get("is_accepted")
+        if isinstance(is_accepted, str):
+            is_accepted = {"true": True, "false": False}.get(is_accepted.lower())
+        if not isinstance(is_accepted, bool):
+            return Response({"error": "is_accepted must be true or false"}, status=status.HTTP_400_BAD_REQUEST)
+
+        investigation.acceptance_status = "accepted" if is_accepted else "not_accepted"
+        investigation.accepted_by = request.user
+        investigation.accepted_at = timezone.now()
+        investigation.acceptance_remarks = request.data.get("remarks")
+        investigation.save(update_fields=["acceptance_status", "accepted_by", "accepted_at", "acceptance_remarks"])
+
+        return Response(self.get_serializer(investigation).data)
+
     # -----------------------------
     # Generate Follow-up Sample
     # -----------------------------

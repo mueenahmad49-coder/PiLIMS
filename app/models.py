@@ -1351,6 +1351,18 @@ class Investigation(models.Model):
     corrective_actions = models.TextField(blank=True, null=True)
     preventive_actions = models.TextField(blank=True, null=True)
 
+    ACCEPTANCE_STATUS_CHOICES = (
+        ("pending", "Pending"),
+        ("accepted", "Accepted"),
+        ("not_accepted", "Not Accepted"),
+    )
+    acceptance_status = models.CharField(max_length=20, choices=ACCEPTANCE_STATUS_CHOICES, default="pending")
+    accepted_by = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, blank=True, related_name="accepted_investigations"
+    )
+    accepted_at = models.DateTimeField(null=True, blank=True)
+    acceptance_remarks = models.TextField(blank=True, null=True)
+
     def __str__(self):
         return f"Investigation for Sample {self.sample.id}"
 

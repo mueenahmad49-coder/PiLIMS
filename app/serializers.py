@@ -3046,9 +3046,13 @@ class InvestigationSerializer(serializers.ModelSerializer):
         format="%d-%m-%Y"
         # read_only=True
     )
+    accepted_by_name = serializers.CharField(source="accepted_by.name", read_only=True)
+
     class Meta:
         model = models.Investigation
         fields = "__all__"
+        # Set only through the /accept/ endpoint so the record can't be faked via a normal update
+        read_only_fields = ["acceptance_status", "accepted_by", "accepted_at", "acceptance_remarks"]
 
 
 from rest_framework.exceptions import ValidationError
