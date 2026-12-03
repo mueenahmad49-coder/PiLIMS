@@ -1348,6 +1348,14 @@ def process_inspection( inspection, request):
         # return sample_id
 
 
+def _grn_key(sample_form):
+    """Use the form's own GRN field name if it has one, else "GRN Number"."""
+    for field in sample_form.fields.all():
+        if field.field_name.strip().lower() in ("grn number", "grn no", "grn no.", "grn"):
+            return field.field_name
+    return "GRN Number"
+
+
 def create_sample_from_inspection(inspection, user):
     try:
 
@@ -1356,6 +1364,12 @@ def create_sample_from_inspection(inspection, user):
         ).first()
 
         if existing_entry:
+            data = existing_entry.data or {}
+            grn_key = _grn_key(existing_entry.form)
+            if data.get(grn_key) != inspection.grn_number:
+                data[grn_key] = inspection.grn_number
+                existing_entry.data = data
+                existing_entry.save(update_fields=["data"])
             return existing_entry.id
 
         sample_form = models.SampleForm.objects.filter(
@@ -1430,6 +1444,9 @@ def create_sample_from_inspection(inspection, user):
 
             else:
                 clean_data[field.field_name] = None
+
+        # Inspection samples always carry the GRN number in data
+        clean_data[_grn_key(sample_form)] = inspection.grn_number
 
         apply_auto_fill(sample_form.fields.all(), clean_data)
         product_type = inspection.material_type
