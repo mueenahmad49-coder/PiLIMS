@@ -16,14 +16,17 @@ from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
 
 from jinja2 import Template as JinjaTemplate
-from weasyprint import HTML
 import re
 from datetime import datetime
 import traceback
 import qrcode
 from datetime import timedelta
 from django.utils import timezone
-from weasyprint import HTML, CSS
+try:
+    from weasyprint import HTML, CSS
+except OSError:
+    HTML = None
+    CSS = None
 import os,base64
 from django.conf import settings
 from django.core.files.base import ContentFile

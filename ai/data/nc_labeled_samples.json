@@ -1,0 +1,72 @@
+[
+  {
+    "sample_id": "TEST-NC-01",
+    "description": "Analytical balance EQ-BAL-04 calibration certificate expired 5 days ago, yet analyst weighed standards for HPLC assay.",
+    "lab_section": "Instrumental Analysis (HPLC/GC)",
+    "expected_category": "Machine",
+    "expected_severity": "Major",
+    "expected_iso17025_clause": "6.4",
+    "is_confidential": false,
+    "notes": "Expired equipment calibration directly impacts measurement validity."
+  },
+  {
+    "sample_id": "TEST-NC-02",
+    "description": "Cold storage fridge ka temperature 14.5 C tak chala gaya raat ko jabke limit 2-8 C thi, microbiology samples andar pare thay.",
+    "lab_section": "Microbiology",
+    "expected_category": "Environment",
+    "expected_severity": "Critical",
+    "expected_iso17025_clause": "6.3",
+    "is_confidential": false,
+    "notes": "Roman Urdu mixed input testing environmental excursion."
+  },
+  {
+    "sample_id": "TEST-NC-03",
+    "description": "Analyst used obsolete printed SOP-CHEM-09 Rev 1 instead of current Rev 3 during TDS water testing.",
+    "lab_section": "Water & Environment",
+    "expected_category": "Method",
+    "expected_severity": "Minor",
+    "expected_iso17025_clause": "8.3",
+    "is_confidential": false,
+    "notes": "Document control deviation where test formula remained unchanged."
+  },
+  {
+    "sample_id": "TEST-NC-04",
+    "description": "Expired Hydrochloric Acid reagent bottle (expired last month) was used for sample digestion in Heavy Metals lab.",
+    "lab_section": "Metals (AAS/ICP)",
+    "expected_category": "Material",
+    "expected_severity": "Critical",
+    "expected_iso17025_clause": "6.6",
+    "is_confidential": false,
+    "notes": "Expired reagent invalidates chemical digestion results."
+  },
+  {
+    "sample_id": "TEST-NC-05",
+    "description": "Newly hired junior technician performed GC-MS testing without documented authorization or competency sign-off.",
+    "lab_section": "Instrumental Analysis (HPLC/GC)",
+    "expected_category": "Man",
+    "expected_severity": "Major",
+    "expected_iso17025_clause": "6.2",
+    "is_confidential": false,
+    "notes": "Personnel competence and authorization breach."
+  },
+  {
+    "sample_id": "TEST-NC-06",
+    "description": "Measurement uncertainty budget was not calculated or reported for Lead (Pb) conformity statement requested by client.",
+    "lab_section": "Metals (AAS/ICP)",
+    "expected_category": "Measurement",
+    "expected_severity": "Major",
+    "expected_iso17025_clause": "7.6",
+    "is_confidential": false,
+    "notes": "Missing measurement uncertainty evaluation."
+  },
+  {
+    "sample_id": "TEST-NC-07",
+    "description": "Confidential internal audit found conflict of interest: analyst had undisclosed financial link with pharmaceutical client.",
+    "lab_section": "Quality Assurance",
+    "expected_category": "Man",
+    "expected_severity": "Critical",
+    "expected_iso17025_clause": "4.1",
+    "is_confidential": true,
+    "notes": "Restricted/confidential case used to verify role-based access control in S1-27."
+  }
+]

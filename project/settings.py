@@ -12,7 +12,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 load_dotenv(BASE_DIR / ".env")
 
-SECRET_KEY = "9w0r4r7y&aokq%s!ftu9r+de*-pchjqw%+ov38e*e$2lvzs3yh"
+SECRET_KEY = os.environ.get("SECRET_KEY", "")
 
 DEBUG = False if os.environ.get("DEBUG") == "False" else True
 

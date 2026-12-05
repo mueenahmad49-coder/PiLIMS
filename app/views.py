@@ -37,7 +37,11 @@ from app.mixins import TrackUserMixin
 from django.http import HttpResponse
 import csv
 from io import StringIO
-from weasyprint import HTML, CSS
+try:
+    from weasyprint import HTML, CSS
+except OSError:
+    HTML = None
+    CSS = None
 import tempfile
 import os,base64
 from django.db.models import Count, Sum, Avg, Q, F, ExpressionWrapper, DurationField
