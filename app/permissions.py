@@ -143,6 +143,7 @@ class HasModulePermission(BasePermission):
             "consume": "consume_stock",
             "stocks": "view", 
             "approve": "update",
+            "accept": "update",
             "update_disposal": "disposal",
         }
 

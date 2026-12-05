@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from rest_framework.exceptions import ValidationError
 from rest_framework.authtoken.models import Token
@@ -5,14 +6,13 @@ from rest_framework.authtoken.models import Token
 
 User = get_user_model()
 
-LICENSE_DATA = {
-    "max_users": 50,
-    "concurrent_users": 50,
-}
-
 
 def check_user_limit():
-    max_users = int(LICENSE_DATA.get("max_users", 50))
+    license_data = settings.LICENSE_DATA or {}
+
+    max_users = int(
+        license_data.get("max_users", 1)
+    )
 
     active_users = User.objects.filter(
         is_active=True
@@ -25,7 +25,11 @@ def check_user_limit():
 
 
 def check_concurrent_user_limit(user):
-    concurrent_limit = int(LICENSE_DATA.get("concurrent_users", 50))
+    license_data = settings.LICENSE_DATA or {}
+
+    concurrent_limit = int(
+        license_data.get("concurrent_users", 1)
+    )
 
     # Debug
     print("\n========== CONCURRENT USER CHECK ==========")

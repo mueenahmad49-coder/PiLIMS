@@ -28,7 +28,82 @@ import os,base64
 from django.conf import settings
 from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
+from jinja2 import Environment, ChainableUndefined
 
+
+
+# -----------------------------------------------------------------
+# Lenient Jinja rendering for report templates
+# -----------------------------------------------------------------
+class LenientUndefined(ChainableUndefined):
+    """
+    Undefined that never raises: attribute/item access chains, and
+    calling it (e.g. ``{{ none_value.title() }}``) renders as empty.
+    """
+
+    def __call__(self, *args, **kwargs):
+        return self
+
+
+class DateStr(str):
+    """
+    A str that also supports ``.strftime()`` when it holds a parseable
+    date / datetime, so templates calling ``value.strftime(...)`` on
+    JSON/SQL string dates keep working. Renders exactly like the
+    original string otherwise.
+    """
+
+    _FORMATS = (
+        "%Y-%m-%d",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M:%S.%f",
+        "%d/%m/%Y",
+        "%d-%m-%Y",
+        "%m/%d/%Y",
+    )
+
+    def _to_datetime(self):
+        text = self.strip()
+        if not text:
+            return None
+        try:
+            return datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            pass
+        for fmt in self._FORMATS:
+            try:
+                return datetime.strptime(text, fmt)
+            except ValueError:
+                continue
+        return None
+
+    def strftime(self, fmt):
+        dt = self._to_datetime()
+        return dt.strftime(fmt) if dt else str(self)
+
+
+def _wrap_report_values(value):
+    """Recursively wrap strings so templates can call .strftime() on them."""
+    if isinstance(value, str) and not isinstance(value, DateStr):
+        return DateStr(value)
+    if isinstance(value, dict):
+        return {k: _wrap_report_values(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_wrap_report_values(v) for v in value]
+    return value
+
+
+_report_jinja_env = Environment(undefined=LenientUndefined)
+
+
+def render_report_html(html_content, context):
+    """Render a report Jinja template without crashing on missing data."""
+    safe_context = {
+        key: _wrap_report_values(val) for key, val in context.items()
+    }
+    return _report_jinja_env.from_string(html_content or "").render(
+        safe_context
+    )
 
 
 # paginate queryset generic function
@@ -42,17 +117,79 @@ def paginate_queryset(request, view, queryset, serializer_class):
 
 
 
-def create_entry_analyses(entry, analysis_ids, product_id=None):
+def _create_default_analysis_components(entry_analysis, analysis):
     from app import models
+
+    components = list(
+        analysis.components
+        .select_related("unit", "custom_function")
+        .prefetch_related("function_parameters")
+    )
+    entry_analysis.components.add(*components)
+
+    component_to_sample_component = {}
+    for component in components:
+        sample_component, _ = models.SampleComponent.objects.get_or_create(
+            entry_analysis=entry_analysis,
+            component=component,
+            defaults={
+                "type": "Numeric" if component.calculated else component.type,
+                "name": component.name,
+                "unit": component.unit,
+                "minimum": component.minimum,
+                "maximum": component.maximum,
+                "decimal_places": component.decimal_places,
+                "rounding": component.rounding,
+                "spec_limits": component.spec_limits,
+                "description": component.description,
+                "optional": component.optional,
+                "calculated": component.calculated,
+                "custom_function": component.custom_function,
+                "acceptance_criteria": component.acceptance_criteria,
+                "default_result": component.default_result,
+            },
+        )
+        component_to_sample_component[component.id] = sample_component
+
+    for component in components:
+        if not component.calculated:
+            continue
+
+        sample_component = component_to_sample_component[component.id]
+        for parameter in component.function_parameters.all():
+            mapped_sample_component = component_to_sample_component.get(
+                parameter.mapped_component_id
+            )
+            if mapped_sample_component:
+                models.SampleComponentFunctionParameter.objects.get_or_create(
+                    sample_component=sample_component,
+                    parameter=parameter.parameter,
+                    defaults={
+                        "mapped_sample_component": mapped_sample_component
+                    },
+                )
+
+
+def create_entry_analyses(
+    entry,
+    analysis_ids,
+    product_id=None,
+    default_component_analysis_ids=None,
+):
+    from app import models
+
+    default_component_analysis_ids = set(default_component_analysis_ids or ())
 
     if not product_id:
         for analysis in models.Analysis.objects.filter(
             id__in=analysis_ids
         ):
-            models.DynamicFormEntryAnalysis.objects.get_or_create(
+            entry_analysis, _ = models.DynamicFormEntryAnalysis.objects.get_or_create(
                 entry=entry,
                 analysis=analysis
             )
+            if analysis.id in default_component_analysis_ids:
+                _create_default_analysis_components(entry_analysis, analysis)
         return
 
     # Get analyses in product display order
@@ -165,7 +302,81 @@ def create_entry_analyses(entry, analysis_ids, product_id=None):
                         "mapped_sample_component": mapped_sc
                     }
                 )
+
+    for analysis in models.Analysis.objects.filter(
+        id__in=default_component_analysis_ids
+    ):
+        entry_analysis, _ = models.DynamicFormEntryAnalysis.objects.get_or_create(
+            entry=entry,
+            analysis=analysis,
+        )
+        _create_default_analysis_components(entry_analysis, analysis)
              
+
+def get_packaging_material_grammage_analysis_ids(product_type, product_id=None):
+    from app import models
+
+    if product_type in (None, ""):
+        return set()
+
+    product_type = str(product_type).strip()
+    if product_type.isdigit():
+        product_type = (
+            models.Value.objects
+            .filter(pk=int(product_type))
+            .values_list("value", flat=True)
+            .first()
+            or product_type
+        )
+
+    product_type_code = product_type.upper().replace(" ", "_")
+    if product_type_code not in {
+        "PACKAGING_MATERIAL",
+        "PACKAGING_MATERIALS",
+    }:
+        return set()
+
+    grammage_analyses = list(
+        models.Analysis.objects
+        .filter(name__icontains="grammage")
+        .values_list("id", "name")
+    )
+    grammage_analysis_ids = {
+        analysis_id for analysis_id, _ in grammage_analyses
+    }
+    if product_id and models.ProductSamplingGradeAnalysis.objects.filter(
+        product_sampling_grade__product_id=product_id,
+        analysis_id__in=grammage_analysis_ids,
+    ).exists():
+        return set()
+
+    if not product_id:
+        return grammage_analysis_ids
+
+    product_name = (
+        models.Product.objects
+        .filter(pk=product_id)
+        .values_list("name", flat=True)
+        .first()
+        or ""
+    )
+    linked_analysis_names = models.ProductSamplingGradeAnalysis.objects.filter(
+        product_sampling_grade__product_id=product_id
+    ).values_list("analysis__name", flat=True)
+    product_context = " ".join(
+        [product_name, *linked_analysis_names]
+    ).casefold()
+
+    matching_analysis_ids = set()
+    for analysis_id, analysis_name in grammage_analyses:
+        descriptor = analysis_name.casefold().split(
+            "grammage", 1
+        )[-1].strip(" -_")
+        if descriptor and descriptor in product_context:
+            matching_analysis_ids.add(analysis_id)
+
+    return matching_analysis_ids or grammage_analysis_ids
+
 
 # def create_entry_analyses(entry, analysis_ids):
 #     from app import models
@@ -233,11 +444,16 @@ def update_status_with_history(entry, new_status, user,reason=None):
         )
 
 
+
 def generate_report(template_id, sample_id, request):
     temp_path = None
-    pdf_path = None
+    report = None
+
     try:
-        template_obj = models.QueryReportTemplate.objects.get(id=template_id)
+        template_obj = models.QueryReportTemplate.objects.get(
+            id=template_id
+        )
+
         entry = models.DynamicFormEntry.objects.get(id=sample_id)
 
         params = {"sample_id": int(sample_id)}
@@ -245,25 +461,38 @@ def generate_report(template_id, sample_id, request):
         # Execute SQL
         with connection.cursor() as cursor:
             cursor.execute(template_obj.sql_query, params)
+
             columns = [col[0] for col in cursor.description]
-            result = [dict(zip(columns, row)) for row in cursor.fetchall()]
+
+            result = [
+                dict(zip(columns, row))
+                for row in cursor.fetchall()
+            ]
 
         if not result:
+            print(f"No report data found for entry {sample_id}")
             return None
 
-        # Parse JSON field
+        # Parse JSON
         parsed_data = {}
+
         if "data" in result[0]:
+            raw_data = result[0]["data"]
+
             try:
-                parsed_data = json.loads(result[0]["data"])
-            except:
-                pass
-            
-        report = models.GeneratedReport.objects.create(
+                if isinstance(raw_data, str):
+                    parsed_data = json.loads(raw_data)
+                elif isinstance(raw_data, dict):
+                    parsed_data = raw_data
+            except (ValueError, TypeError) as e:
+                print(f"JSON parsing error: {e}")
+
+        # Get existing report or create new one
+        report, created = models.GeneratedReport.objects.get_or_create(
             sample=entry,
             template=template_obj
         )
-        
+
         context_data = {
             "rows": result,
             "entry": entry,
@@ -273,25 +502,22 @@ def generate_report(template_id, sample_id, request):
             "report_number": report.id,
         }
 
-        # Render HTML
-
+        # Render Jinja HTML
         html_content = template_obj.jinja_html_content or ""
         css_content = template_obj.css_content or ""
 
-        # Render Jinja HTML
-        jinja_template = JinjaTemplate(html_content)
-        rendered_html = jinja_template.render(context_data)
+        rendered_html = render_report_html(html_content, context_data)
 
-        # Report number
+        # Add report number
         report_html = f"""
         <div class="report-number">
             Report No: {report.id}
         </div>
         """
 
-        # Check whether HTML already contains body
-        if "</body>" in rendered_html.lower():
-            import re
+        import re
+
+        if re.search(r"</body\s*>", rendered_html, re.IGNORECASE):
             rendered_html = re.sub(
                 r"</body\s*>",
                 report_html + "</body>",
@@ -304,26 +530,29 @@ def generate_report(template_id, sample_id, request):
 
         # Default CSS
         default_css = """
-            .report-number {
-                position: fixed;
-                top: 5px;
-                right: 5px;
-                font-size: 10px;
-                font-weight: bold;
-            }
+        .report-number {
+            position: fixed;
+            top: 5px;
+            right: 5px;
+            font-size: 10px;
+            font-weight: bold;
+        }
         """
 
-        # Combine separate CSS with default CSS
         combined_css = f"""
         {css_content}
 
         {default_css}
         """
 
-        # --------------------------------
-        # GENERATE PDF
-        # --------------------------------
+        # Create temporary PDF file
+        with tempfile.NamedTemporaryFile(
+            delete=False,
+            suffix=".pdf"
+        ) as temp_pdf:
+            temp_path = temp_pdf.name
 
+        # Generate PDF only once
         html_document = HTML(
             string=rendered_html,
             base_url=request.build_absolute_uri("/")
@@ -333,38 +562,44 @@ def generate_report(template_id, sample_id, request):
             target=temp_path,
             stylesheets=[
                 CSS(string=combined_css)
-            ] if combined_css.strip() else []
+            ]
         )
 
-
-        # Generate PDF
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as temp_pdf:
-            temp_path = temp_pdf.name
-
-        HTML(string=rendered_html).write_pdf(
-            target=temp_path,
-            stylesheets=[CSS(string=default_css)]
-        )
-
-        # Save file
+        # Save PDF
         with open(temp_path, "rb") as f:
             file_content = ContentFile(f.read())
 
         pdf_filename = f"{template_obj.name}_entry_{sample_id}.pdf"
-        pdf_path = default_storage.save(f"reports/{pdf_filename}", file_content)
+
+        pdf_path = default_storage.save(
+            f"reports/{pdf_filename}",
+            file_content
+        )
+
         pdf_url = default_storage.url(pdf_path)
 
-        os.remove(temp_path)
-
+        # Update existing report
         report.pdf_url = pdf_url
+
         report.save(update_fields=["pdf_url"])
+
+        print(
+            f"[REPORT SUCCESS] Entry {sample_id}, "
+            f"Template: {template_obj.name}, URL: {pdf_url}"
+        )
 
         return pdf_url
 
     except Exception as e:
         import traceback
-        print(f"Report generation failed: {e}")
+
+        print(
+            f"[REPORT ERROR] Entry {sample_id}, "
+            f"Template {template_id}: {str(e)}"
+        )
+
         traceback.print_exc()
+
         return None
 
     finally:
@@ -687,6 +922,100 @@ def get_product(product_name):
         name__iexact=str(product_name).strip()
     ).first()
 
+# ----------------------------------
+# FIELD AUTO-FILL RULES (configured per SampleField.auto_fill)
+# ----------------------------------
+# Rule shape (stored on the target field, managed from the Sample Form builder):
+#   {"type": "date_offset", "source_field": "Manufacturing Date",
+#    "years": 1, "months": 0, "days": 0, "editable": true}
+# editable=true  -> value is pre-filled but the user may override it
+# editable=false -> value is always computed (FE should render it read-only)
+AUTO_FILL_TYPES = {
+    "date_offset": "Date = another date field + years/months/days",
+}
+DATE_OFFSET_UNITS = ("years", "months", "days")
+
+
+def validate_auto_fill_rule(rule, target_name, form_fields):
+    """Return an error string, or None if the rule is valid.
+
+    form_fields: {field_name: field_property} for all fields of the same form.
+    """
+    if not isinstance(rule, dict):
+        return "auto_fill must be an object."
+    if rule.get("type") not in AUTO_FILL_TYPES:
+        return f"auto_fill.type must be one of: {', '.join(AUTO_FILL_TYPES)}."
+
+    source = rule.get("source_field")
+    if not source or source not in form_fields:
+        return f"auto_fill.source_field '{source}' is not a field of this form."
+    if source == target_name:
+        return "auto_fill.source_field cannot be the field itself."
+
+    if rule["type"] == "date_offset":
+        date_props = ("date", "date_time")
+        if form_fields.get(target_name) not in date_props or form_fields.get(source) not in date_props:
+            return "date_offset can only be used between date fields."
+        for unit in DATE_OFFSET_UNITS:
+            if not isinstance(rule.get(unit, 0), int):
+                return f"auto_fill.{unit} must be an integer."
+        if not any(rule.get(unit) for unit in DATE_OFFSET_UNITS):
+            return "date_offset needs at least one of years, months or days."
+    if not isinstance(rule.get("editable", True), bool):
+        return "auto_fill.editable must be true or false."
+    return None
+
+
+def compute_auto_fill(rule, source_value):
+    """Compute the target value from the source value, or None if not possible."""
+    if source_value in (None, ""):
+        return None
+    if rule.get("type") == "date_offset":
+        from dateutil.relativedelta import relativedelta
+        try:
+            if hasattr(source_value, "year"):
+                base = source_value
+            else:
+                base = datetime.strptime(str(source_value).strip()[:10], "%Y-%m-%d")
+        except ValueError:
+            return None
+        # relativedelta clamps month ends: 29 Feb + 1 year -> 28 Feb
+        result = base + relativedelta(**{u: rule.get(u, 0) for u in DATE_OFFSET_UNITS})
+        return result.strftime("%Y-%m-%d")
+    return None
+
+
+def apply_auto_fill(fields, data, old_data=None):
+    """Apply every field's auto_fill rule to `data` (in place) and return it.
+
+    fields:   the form's SampleField objects (in form order).
+    old_data: previous entry data on update, None on create.
+
+    A computed value is written when the rule is not editable, when the target
+    is empty, or (on update) when the source changed and the user left the
+    target untouched.
+    """
+    for field in fields:
+        rule = field.auto_fill
+        if not rule:
+            continue
+        target, source = field.field_name, rule.get("source_field")
+        value = compute_auto_fill(rule, data.get(source))
+        if value is None:
+            continue
+
+        source_changed = old_data is not None and data.get(source) != old_data.get(source)
+        target_untouched = old_data is not None and data.get(target) == old_data.get(target)
+
+        if (
+            not rule.get("editable", True)
+            or not data.get(target)
+            or (source_changed and target_untouched)
+        ):
+            data[target] = value
+    return data
+
+
 def build_entry_data(row, product):
 
     clean_data = {}
@@ -711,6 +1040,7 @@ def build_entry_data(row, product):
 def process_excel_file(file, user, sample_form):
 
     sheets = pd.read_excel(file, sheet_name=None)
+    form_fields = list(sample_form.fields.all())
 
     all_entries = []
 
@@ -734,6 +1064,7 @@ def process_excel_file(file, user, sample_form):
             # CLEAN DATA BUILD
             # -------------------------
             clean_data = build_entry_data(row, product)
+            apply_auto_fill(form_fields, clean_data)
 
             entry.data = clean_data
             entry.save()
@@ -1017,6 +1348,14 @@ def process_inspection( inspection, request):
         # return sample_id
 
 
+def _grn_key(sample_form):
+    """Use the form's own GRN field name if it has one, else "GRN Number"."""
+    for field in sample_form.fields.all():
+        if field.field_name.strip().lower() in ("grn number", "grn no", "grn no.", "grn"):
+            return field.field_name
+    return "GRN Number"
+
+
 def create_sample_from_inspection(inspection, user):
     try:
 
@@ -1025,6 +1364,12 @@ def create_sample_from_inspection(inspection, user):
         ).first()
 
         if existing_entry:
+            data = existing_entry.data or {}
+            grn_key = _grn_key(existing_entry.form)
+            if data.get(grn_key) != inspection.grn_number:
+                data[grn_key] = inspection.grn_number
+                existing_entry.data = data
+                existing_entry.save(update_fields=["data"])
             return existing_entry.id
 
         sample_form = models.SampleForm.objects.filter(
@@ -1100,6 +1445,21 @@ def create_sample_from_inspection(inspection, user):
             else:
                 clean_data[field.field_name] = None
 
+        # Inspection samples always carry the GRN number in data
+        clean_data[_grn_key(sample_form)] = inspection.grn_number
+
+        apply_auto_fill(sample_form.fields.all(), clean_data)
+        product_type = inspection.material_type
+        if product_type in (None, "") and product:
+            product_type = product.product_type
+        packaging_grammage_analysis_ids = (
+            get_packaging_material_grammage_analysis_ids(
+                product_type,
+                product_id=product_id,
+            )
+        )
+        auto_analysis_ids.update(packaging_grammage_analysis_ids)
+
         entry.data = clean_data
         entry.save()
 
@@ -1113,7 +1473,8 @@ def create_sample_from_inspection(inspection, user):
             create_entry_analyses(
                 entry,
                 auto_analysis_ids,
-                product_id
+                product_id,
+                default_component_analysis_ids=packaging_grammage_analysis_ids,
             )
 
         return entry.id
@@ -1184,9 +1545,9 @@ def generate_ims_report( request, sample_id):
 
         context["sample_url"] = qr_url
 
-        rendered_html = JinjaTemplate(
-            template.jinja_html_content
-        ).render(context)
+        rendered_html = render_report_html(
+            template.jinja_html_content, context
+        )
 
         default_css = """
         @page { size:A4; margin:10mm; }
@@ -1285,6 +1646,12 @@ def execute_query(sql_query, params):
         ]
 
     return rows
+
+
+# Generic activity logger used throughout the system (see app/activity.py).
+# Signature: log_activity(user=None, action, model_name, object_id=None,
+#                         description=None, changes=None, extra=None, on_commit=False)
+from app.activity import log_activity  # noqa: E402,F401
 
 # def generate_atr_number(entry):
 #     if not entry.atr_number:

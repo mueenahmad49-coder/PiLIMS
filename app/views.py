@@ -42,7 +42,13 @@ import tempfile
 import os,base64
 from django.db.models import Count, Sum, Avg, Q, F, ExpressionWrapper, DurationField
 from .filters import GenericSearchFilter, GenericAdvancedSearchFilter
-from .utility import create_entry_analyses,update_status_with_history
+from .utility import (
+    create_entry_analyses,
+    get_packaging_material_grammage_analysis_ids,
+    update_status_with_history,
+    apply_auto_fill,
+    AUTO_FILL_TYPES,
+)
 
 from app.serializers import ComponentResultSerializer
 from app.user_limit import check_user_limit, check_concurrent_user_limit
@@ -56,7 +62,7 @@ from django.db import connection
 from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import csrf_exempt
 from jinja2 import Template as JinjaTemplate
-from .pagination import CustomPageNumberPagination
+from .pagination import CustomPageNumberPagination, CustomOrderingFilter
 from datetime import datetime, timedelta
 import qrcode
 import base64
@@ -70,8 +76,24 @@ from django.contrib.sessions.models import Session
 from django.db.utils import NotSupportedError
 from app.utility import process_inspection, generate_ims_report
 import time as time_module
-from app.notification import create_sample_logged_notification, create_sample_completed_notification, create_out_of_specs_notification
+from app.notification import create_sample_logged_notification, create_sample_completed_notification, create_out_of_specs_notification, send_sample_released_email, create_inspection_updated_notification, create_inspection_deleted_notification
 from app.excel_export import ExcelExportMixin
+from app.activity import log_activity
+from app.query_optimizations import (
+    RELEASE_REPORT_TEMPLATES_BY_PRODUCT_TYPE,
+    ReadOptimizedViewSetMixin,
+    analysis_prefetches,
+    consumptions_prefetch,
+    inspection_samples_prefetch,
+    optimize_entry_queryset,
+    product_sampling_grades_prefetch,
+    request_field_attachments_prefetch,
+    sample_component_parameters_prefetch,
+    sample_form_prefetches,
+    stocks_with_consumptions_prefetch,
+    user_groups_with_users,
+    user_trainings_prefetch,
+)
 
 
 def get_config(key, default=None):
@@ -170,6 +192,14 @@ class LoginView(views.APIView):
                 request.session["pending_2fa_user_id"] = user_auth.id
                 request.session.save()
 
+                log_activity(
+                    user=user_auth,
+                    action="login_2fa_pending",
+                    model_name="User",
+                    object_id=user_auth.id,
+                    description=f"{user_auth.name} passed password check, awaiting 2FA",
+                )
+
                 return Response(
                     {
                         "message": "2FA required",
@@ -184,6 +214,14 @@ class LoginView(views.APIView):
             token, _ = Token.objects.get_or_create(user=user_auth)
 
             update_last_login(None, user_auth)
+
+            log_activity(
+                user=user_auth,
+                action="login",
+                model_name="User",
+                object_id=user_auth.id,
+                description=f"{user_auth.name} logged in",
+            )
 
             user_data = UserSerializer(
                 user_auth,
@@ -241,6 +279,14 @@ class LogoutView(views.APIView):
     def post(self, request, *args, **kwargs):
         # Delete the current user's authentication token
         Token.objects.filter(user=request.user).delete()
+
+        log_activity(
+            user=request.user,
+            action="logout",
+            model_name="User",
+            object_id=request.user.id,
+            description=f"{request.user} logged out",
+        )
 
         return Response(
             {"message": "Logged out successfully."},
@@ -384,6 +430,14 @@ class TwoFactorVerifyView(APIView):
             token, _ = Token.objects.get_or_create(user=user)
             update_last_login(None, user)
             session.delete()
+
+            log_activity(
+                user=user,
+                action="login",
+                model_name="User",
+                object_id=user.id,
+                description=f"{user} logged in (2FA verified)",
+            )
 
             user_data = UserSerializer(user, context={"request": request}).data
 
@@ -580,7 +634,10 @@ class TwoFactorDisableView(APIView):
 
 #         return Response({"error": "Invalid step"}, status=400)
 
-class UserViewSet(TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
+class UserViewSet(ReadOptimizedViewSetMixin, TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
+    def get_read_prefetches(self):
+        return ["groups", "user_permissions", "user_groups", "roles__permissions", "roles__users"]
+
     serializer_class = UserSerializer
     permission_classes = [IsAuthenticated,HasModulePermission]
     # filter_backends = [SearchFilter, DjangoFilterBackend, GenericSearchFilter]
@@ -753,7 +810,10 @@ class AnalysisAttachmentViewSet(TrackUserMixin,viewsets.ModelViewSet):
         return Response(attachments, status=status.HTTP_201_CREATED)
 
 
-class AnalysisViewSet(TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
+class AnalysisViewSet(ReadOptimizedViewSetMixin, TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
+    def get_read_prefetches(self):
+        return analysis_prefetches()
+
     queryset = models.Analysis.objects.all()
     serializer_class = AnalysisSerializer
     permission_classes = [IsAuthenticated, HasModulePermission]
@@ -819,7 +879,10 @@ class CustomFunctionViewSet(TrackUserMixin,viewsets.ModelViewSet, ExcelExportMix
         return super().create(request, *args, **kwargs)
 
 
-class InstrumentViewSet(TrackUserMixin,viewsets.ModelViewSet, ExcelExportMixin):
+class InstrumentViewSet(ReadOptimizedViewSetMixin, TrackUserMixin,viewsets.ModelViewSet, ExcelExportMixin):
+    def get_read_prefetches(self):
+        return ["history", *user_groups_with_users()]
+
     queryset = models.Instrument.objects.all()
     serializer_class = InstrumentSerializer
     permission_classes = [IsAuthenticated,HasModulePermission]
@@ -847,7 +910,11 @@ class InstrumentHistoryViewSet(TrackUserMixin,viewsets.ModelViewSet):
     filter_backends = [GenericSearchFilter]
 
 
-class InventoryViewSet(TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
+class InventoryViewSet(ReadOptimizedViewSetMixin, TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
+    read_select_related = ('unit',)
+    def get_read_prefetches(self):
+        return [*user_groups_with_users(), stocks_with_consumptions_prefetch()]
+
     queryset = models.Inventory.objects.all()
     serializer_class = InventorySerializer
     permission_classes = [IsAuthenticated, HasModulePermission]
@@ -946,11 +1013,11 @@ class InventoryViewSet(TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
         except models.Inventory.DoesNotExist:
             return Response({"error": "Inventory not found"}, status=404)
 
-        stocks = inventory.stocks.all()  # Get all related stocks
+        stocks = inventory.stocks.prefetch_related(consumptions_prefetch())  # Get all related stocks
         stock_data = StockSerializer(stocks, many=True).data
 
         # Optional: include consumption history for these stocks
-        consumptions = models.StockConsumption.objects.filter(stock__inventory=inventory).order_by("-created_at")
+        consumptions = models.StockConsumption.objects.filter(stock__inventory=inventory).select_related("consumed_by").order_by("-created_at")
         consumption_data = StockConsumptionSerializer(consumptions, many=True).data
 
         return Response({
@@ -962,14 +1029,20 @@ class InventoryViewSet(TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
         }, status=status.HTTP_200_OK)
 
 
-class StockViewSet(TrackUserMixin,viewsets.ModelViewSet):
+class StockViewSet(ReadOptimizedViewSetMixin, TrackUserMixin,viewsets.ModelViewSet):
+    def get_read_prefetches(self):
+        return [consumptions_prefetch()]
+
     queryset = models.Stock.objects.all()
     serializer_class = StockSerializer
     permission_classes = [IsAuthenticated,HasModulePermission]
     filter_backends = [GenericSearchFilter]
 
 
-class UnitViewSet(TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
+class UnitViewSet(ReadOptimizedViewSetMixin, TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
+    def get_read_prefetches(self):
+        return ["user_groups"]
+
     queryset = models.Unit.objects.all()
     serializer_class = UnitSerializer
     permission_classes = [IsAuthenticated, HasModulePermission]
@@ -1032,7 +1105,10 @@ class CustomerViewSet(TrackUserMixin,viewsets.ModelViewSet, ExcelExportMixin):
         return Response(data, status=status.HTTP_200_OK)
 
 
-class ListViewSet(TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
+class ListViewSet(ReadOptimizedViewSetMixin, TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
+    def get_read_prefetches(self):
+        return ["values", *user_groups_with_users()]
+
     queryset = models.List.objects.all()
     serializer_class = ListSerializer
     permission_classes = [IsAuthenticated, HasModulePermission]
@@ -1059,7 +1135,10 @@ class ValueViewSet(TrackUserMixin,viewsets.ModelViewSet):
     filter_backends = [GenericSearchFilter]
 
 
-class UserGroupViewSet(TrackUserMixin,viewsets.ModelViewSet, ExcelExportMixin):
+class UserGroupViewSet(ReadOptimizedViewSetMixin, TrackUserMixin,viewsets.ModelViewSet, ExcelExportMixin):
+    def get_read_prefetches(self):
+        return ["users"]
+
     queryset = models.UserGroup.objects.all()
     serializer_class = UserGroupSerializer
     permission_classes = [IsAuthenticated,HasModulePermission]
@@ -1067,7 +1146,10 @@ class UserGroupViewSet(TrackUserMixin,viewsets.ModelViewSet, ExcelExportMixin):
     pagination_class = CustomPageNumberPagination
 
 
-class TestMethodViewSet(TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
+class TestMethodViewSet(ReadOptimizedViewSetMixin, TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
+    def get_read_prefetches(self):
+        return user_groups_with_users()
+
     queryset = models.TestMethod.objects.all()
     serializer_class = TestMethodSerializer
     permission_classes = [IsAuthenticated,HasModulePermission]
@@ -1087,14 +1169,21 @@ class TestMethodViewSet(TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin)
         ).distinct()
 
     
-class ComponentViewSet(TrackUserMixin,viewsets.ModelViewSet):
+class ComponentViewSet(ReadOptimizedViewSetMixin, TrackUserMixin,viewsets.ModelViewSet):
+    read_select_related = ('unit', 'listname', 'custom_function')
+    def get_read_prefetches(self):
+        return ["function_parameters__mapped_component"]
+
     queryset = models.Component.objects.all()
     serializer_class = ComponentSerializer
     permission_classes = [IsAuthenticated,HasModulePermission]
     filter_backends = [GenericSearchFilter]
 
 
-class SampleFormViewSet(TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
+class SampleFormViewSet(ReadOptimizedViewSetMixin, TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
+    def get_read_prefetches(self):
+        return sample_form_prefetches()
+
     queryset = models.SampleForm.objects.all()
     serializer_class = SampleFormSerializer
     permission_classes = [IsAuthenticated, HasModulePermission]
@@ -1130,6 +1219,13 @@ class SampleFormViewSet(TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin)
 
         return Response({"type": field_property, "options": []})
 
+    @action(detail=False, methods=['get'], url_path='auto-fill-types')
+    def auto_fill_types(self, request):
+        """Rule types the form builder can offer for a field's auto_fill."""
+        return Response([
+            {"type": key, "label": label} for key, label in AUTO_FILL_TYPES.items()
+        ])
+
 
 class SampleFormSchemaView(APIView):
     permission_classes = [IsAuthenticated, HasModulePermission]
@@ -1159,6 +1255,7 @@ class SampleFormSchemaView(APIView):
                 "name": sample_field.field_name,
                 "type": mapping.get(sample_field.field_property, field_obj.__class__.__name__),
                 "required": sample_field.required,
+                "auto_fill": sample_field.auto_fill,
             }
 
             if sample_field.list_ref:
@@ -1352,7 +1449,8 @@ class SampleFormSubmitView(APIView):
             # ----------------------------------
             #  HANDLE FORM FIELDS
             # ----------------------------------
-            for field in sample_form.fields.all():
+            form_fields = list(sample_form.fields.all())
+            for field in form_fields:
 
                 value = (
                     request.FILES.getlist(field.field_name)
@@ -1404,6 +1502,24 @@ class SampleFormSubmitView(APIView):
                 # 4️⃣ NORMAL FIELD
                 clean_data[field.field_name] = value
 
+            # Apply auto-fill rules defined on the form's fields
+            apply_auto_fill(form_fields, clean_data)
+            product_type = clean_data.get("Product Type")
+            if product_type in (None, "") and product_id:
+                product_type = (
+                    models.Product.objects
+                    .filter(pk=product_id)
+                    .values_list("product_type", flat=True)
+                    .first()
+                )
+            packaging_grammage_analysis_ids = (
+                get_packaging_material_grammage_analysis_ids(
+                    product_type,
+                    product_id=product_id,
+                )
+            )
+            auto_analysis_ids.update(packaging_grammage_analysis_ids)
+
             # ----------------------------------
             #  MANUAL + AUTO ANALYSES (DB ONLY)
             # ----------------------------------
@@ -1417,7 +1533,12 @@ class SampleFormSubmitView(APIView):
                     models.Analysis.objects.filter(id__in=final_analysis_ids)
                 )
 
-                create_entry_analyses(entry, final_analysis_ids, product_id)
+                create_entry_analyses(
+                    entry,
+                    final_analysis_ids,
+                    product_id,
+                    default_component_analysis_ids=packaging_grammage_analysis_ids,
+                )
 
             # ----------------------------------
             #  SAVE ENTRY DATA (RESPONSE SAME)
@@ -1455,12 +1576,15 @@ class SampleFormSubmitView(APIView):
 
 from django.db.models import Q
 from .utility import generate_report
-class DynamicSampleFormEntryViewSet(viewsets.ModelViewSet, ExcelExportMixin):
+class DynamicSampleFormEntryViewSet(ReadOptimizedViewSetMixin, viewsets.ModelViewSet, ExcelExportMixin):
+    def optimize_read_queryset(self, queryset):
+        return optimize_entry_queryset(queryset)
+
     queryset = models.DynamicFormEntry.objects.all().order_by("-created_at")
     serializer_class = DynamicFormEntrySerializer
     permission_classes = [IsAuthenticated, HasModulePermission]
     parser_classes = [MultiPartParser, FormParser, JSONParser]
-    filter_backends = [GenericAdvancedSearchFilter]
+    filter_backends = [GenericAdvancedSearchFilter, CustomOrderingFilter]
     pagination_class = CustomPageNumberPagination
 
     def get_queryset(self):
@@ -1531,7 +1655,18 @@ class DynamicSampleFormEntryViewSet(viewsets.ModelViewSet, ExcelExportMixin):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
+        old_disposals = dict(entries.values_list("id", "disposal"))
         updated_count = entries.update(disposal=disposal)
+
+        # queryset.update() bypasses signals -> log each sample explicitly
+        for entry_id, old_disposal in old_disposals.items():
+            log_activity(
+                action="disposal_update",
+                model_name="Manage Sample",
+                object_id=entry_id,
+                description=f"Manage Sample #{entry_id} disposal: {old_disposal} -> {disposal}",
+                changes={"old": {"disposal": old_disposal}, "new": {"disposal": disposal}},
+            )
 
         return Response(
             {
@@ -1548,6 +1683,55 @@ class DynamicSampleFormEntryViewSet(viewsets.ModelViewSet, ExcelExportMixin):
     # Update Status Endpoint
     # -----------------------------
 
+    @staticmethod
+    def _resolve_product_type_code(entry):
+        """
+        Normalize the entry's product type to a Product.PRODUCT_TYPE code
+        (e.g. "FINISHED_GOODS"). Handles:
+          - codes stored directly ("FINISHED_GOODS")
+          - "Product Types" list Value ids (109 / "109")
+          - display names ("Finished Goods")
+          - fallback to the linked Product's product_type
+        """
+        data = entry.data or {}
+        valid_codes = {
+            code for code, _ in models.Product._meta
+            .get_field("product_type").choices
+        }
+
+        def normalize(text):
+            return str(text).strip().upper().replace(" ", "_")
+
+        raw = data.get("Product Type")
+
+        if raw not in (None, ""):
+            raw_str = str(raw).strip()
+
+            if raw_str.isdigit():
+                value_obj = models.Value.objects.filter(
+                    id=int(raw_str)
+                ).first()
+                if value_obj:
+                    raw_str = value_obj.value
+
+            code = normalize(raw_str)
+            if code in valid_codes:
+                return code
+
+        # Fallback: use the linked Product's type
+        product_id = data.get("Product")
+        if product_id not in (None, ""):
+            try:
+                product = models.Product.objects.filter(
+                    id=int(product_id)
+                ).first()
+            except (TypeError, ValueError):
+                product = None
+            if product and product.product_type:
+                return product.product_type
+
+        return str(raw or "")
+
     def update_oracle_lot_status(self, entry, new_status):
         config = settings.ORACLE_FSCM_CONFIG
 
@@ -1561,8 +1745,9 @@ class DynamicSampleFormEntryViewSet(viewsets.ModelViewSet, ExcelExportMixin):
                 f"Batch Number not found for entry {entry.id}"
             )
 
-        # Product type from DynamicFormEntry JSON
-        product_type = (entry.data or {}).get("Product Type", "")
+        # Product type from DynamicFormEntry JSON (may be a code like
+        # "FINISHED_GOODS" or a "Product Types" list Value id like 109)
+        product_type = self._resolve_product_type_code(entry)
 
         status_mapping = {
             "rejected": "QC Reject",
@@ -1810,6 +1995,19 @@ class DynamicSampleFormEntryViewSet(viewsets.ModelViewSet, ExcelExportMixin):
                 id__in=[entry.id for entry in entries]
             ).update(analyst=analyst)
 
+            # queryset.update() bypasses signals -> log each sample explicitly
+            for entry in entries:
+                log_activity(
+                    action="assign_analyst",
+                    model_name="Manage Sample",
+                    object_id=entry.id,
+                    description=f"Analyst {analyst} assigned to Manage Sample #{entry.id}",
+                    changes={
+                        "old": {"analyst": entry.analyst_id},
+                        "new": {"analyst": analyst.id},
+                    },
+                )
+
             return Response({
                 "message": "Analyst assigned",
                 "updated_ids": [entry.id for entry in entries]
@@ -1921,7 +2119,7 @@ class DynamicSampleFormEntryViewSet(viewsets.ModelViewSet, ExcelExportMixin):
             if new_status == "reactivate":
 
                 update_status_with_history(
-                    entry, "in_progress", user, reason=reason
+                    entry, "completed", user, reason=reason
                 )
 
                 continue
@@ -1955,14 +2153,17 @@ class DynamicSampleFormEntryViewSet(viewsets.ModelViewSet, ExcelExportMixin):
             # RELEASE / REPORT GENERATION
             # -----------------------------
             if new_status == "release":
-
+                product_type = self._resolve_product_type_code(entry)
+                template_names = RELEASE_REPORT_TEMPLATES_BY_PRODUCT_TYPE.get(
+                    product_type,
+                    RELEASE_REPORT_TEMPLATES_BY_PRODUCT_TYPE["PACKAGING_MATERIALS"],
+                )
                 report_templates = models.QueryReportTemplate.objects.filter(
-                    name__in=["COA New", "ATR for FG & BLEND"]
+                    name__in=template_names
                 )
 
                 template_order = {
-                    "ATR for FG & BLEND": 1,
-                    "COA New": 2,
+                    name: index for index, name in enumerate(template_names)
                 }
 
                 report_templates = sorted(
@@ -1977,6 +2178,10 @@ class DynamicSampleFormEntryViewSet(viewsets.ModelViewSet, ExcelExportMixin):
                     exists = models.GeneratedReport.objects.filter(
                         sample=entry,
                         template=template
+                    ).exclude(
+                        pdf_url__isnull=True
+                    ).exclude(
+                        pdf_url=""
                     ).exists()
 
                     if exists:
@@ -2011,6 +2216,28 @@ class DynamicSampleFormEntryViewSet(viewsets.ModelViewSet, ExcelExportMixin):
                     new_status,
                     user
                 )
+
+            # EMAIL ALL USERS THE FINAL COA ON RELEASE
+            if new_status == "release":
+                try:
+                    send_sample_released_email(entry)
+                except Exception as e:
+                    print(f"[RELEASE EMAIL ERROR] Entry: {entry.id}, Error: {str(e)}")
+
+            # CREATE INVESTIGATION IF REJECTED
+            if new_status == "rejected":
+                try:
+                    investigation, created = models.Investigation.objects.get_or_create(
+                        sample_id=entry.id,
+                        defaults={
+                            "rejected_at": timezone.now(),
+                            "rejection_reason": reason
+                        }
+                    )
+                    print(f"[INVESTIGATION] Entry: {entry.id}, Created: {created}")
+
+                except Exception as e:
+                    print(f"[INVESTIGATION ERROR] Entry: {entry.id}, Error: {str(e)}")
 
         # -----------------------------
         # FINAL RESPONSE
@@ -2165,7 +2392,11 @@ class DynamicFormAttachmentViewSet(TrackUserMixin,viewsets.ModelViewSet):
         return Response(attachments, status=status.HTTP_201_CREATED)
 
 
-class SampleComponentViewSet(viewsets.ModelViewSet):
+class SampleComponentViewSet(ReadOptimizedViewSetMixin, viewsets.ModelViewSet):
+    read_select_related = ('component__listname', 'unit', 'custom_function')
+    def get_read_prefetches(self):
+        return [sample_component_parameters_prefetch()]
+
     queryset = models.SampleComponent.objects.all()
     serializer_class = SampleComponentSerializer
     permission_classes = [IsAuthenticated]
@@ -2175,7 +2406,10 @@ class SampleComponentViewSet(viewsets.ModelViewSet):
         return super().partial_update(request, *args, **kwargs)
 
 
-class RequestFormViewSet(TrackUserMixin,viewsets.ModelViewSet, ExcelExportMixin):
+class RequestFormViewSet(ReadOptimizedViewSetMixin, TrackUserMixin,viewsets.ModelViewSet, ExcelExportMixin):
+    def get_read_prefetches(self):
+        return ["fields", *user_groups_with_users(), "sample_form", *sample_form_prefetches("sample_form__")]
+
     queryset = models.RequestForm.objects.all()
     serializer_class = RequestFormSerializer
     permission_classes = [IsAuthenticated,HasModulePermission]
@@ -2438,6 +2672,7 @@ class RequestFormSubmitView(TrackUserMixin,APIView):
                                 value.isoformat() if isinstance(value, datetime) else value
                             )
 
+                    apply_auto_fill(sample_form.fields.all(), clean_sample)
                     sample_entry.data = clean_sample
                     sample_entry.save()
 
@@ -2461,7 +2696,11 @@ class RequestFormSubmitView(TrackUserMixin,APIView):
         return Response(serializer.data, status=status.HTTP_201_CREATED)
 
 
-class DynamicRequestFormEntryViewSet(TrackUserMixin,viewsets.ModelViewSet, ExcelExportMixin):
+class DynamicRequestFormEntryViewSet(ReadOptimizedViewSetMixin, TrackUserMixin,viewsets.ModelViewSet, ExcelExportMixin):
+    read_select_related = ('request_form', 'logged_by', 'analyst')
+    def get_read_prefetches(self):
+        return [request_field_attachments_prefetch()]
+
     queryset = models.DynamicRequestEntry.objects.all().order_by("-created_at")
     serializer_class = DynamicRequestEntrySerializer
     permission_classes = [IsAuthenticated, HasModulePermission]
@@ -2604,6 +2843,7 @@ class DynamicRequestFormEntryViewSet(TrackUserMixin,viewsets.ModelViewSet, Excel
                             value.isoformat() if isinstance(value, datetime) else value
                         )
 
+                apply_auto_fill(sample_form.fields.all(), clean_sample, old_data=sample_entry.data or None)
                 sample_entry.data = clean_sample
                 sample_entry.save()
                 sample_entry_list.append(sample_entry)
@@ -2759,7 +2999,10 @@ class GradeViewSet(viewsets.ModelViewSet):
     serializer_class = GradeSerializer
     permission_classes = [IsAuthenticated, HasModulePermission]
 
-class ProductViewSet(TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
+class ProductViewSet(ReadOptimizedViewSetMixin, TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
+    def get_read_prefetches(self):
+        return [*user_groups_with_users(), product_sampling_grades_prefetch()]
+
     queryset = models.Product.objects.all()
     serializer_class = ProductSerializer
     permission_classes = [IsAuthenticated, HasModulePermission]
@@ -2798,7 +3041,10 @@ class ProductViewSet(TrackUserMixin, viewsets.ModelViewSet, ExcelExportMixin):
 
         return super().destroy(request, *args, **kwargs)
 
-class RoleViewSet(TrackUserMixin,viewsets.ModelViewSet, ExcelExportMixin):
+class RoleViewSet(ReadOptimizedViewSetMixin, TrackUserMixin,viewsets.ModelViewSet, ExcelExportMixin):
+    def get_read_prefetches(self):
+        return ["permissions", "users"]
+
     queryset = models.Role.objects.all()
     serializer_class = RoleSerializer
     filter_backends = [GenericSearchFilter]
@@ -3069,8 +3315,18 @@ class EntryAnalysesSchemaView(APIView):
         entry_analyses = models.DynamicFormEntryAnalysis.objects.filter(
             entry=entry
         ).select_related("analysis").prefetch_related(
-            "sample_components__component"
+            "sample_components__component__listname__values",
+            "sample_components__unit",
         )
+
+        # All results of this entry in one query. ComponentResult has no
+        # default ordering, so .first() per component meant "lowest id":
+        # keep the first one per sample_component when iterating by id.
+        results_by_sc = {}
+        for r in models.ComponentResult.objects.filter(entry=entry).prefetch_related(
+            "documents"
+        ).order_by("id"):
+            results_by_sc.setdefault(r.sample_component_id, r)
 
         for ea in entry_analyses:
             comps = []
@@ -3082,20 +3338,17 @@ class EntryAnalysesSchemaView(APIView):
                 choices = None
 
                 if comp.type and comp.type.lower() == "list" and comp.listname:
-                    choices = list(
-                        comp.listname.values.values_list("value", flat=True)
-                    )
+                    choices = [v.value for v in comp.listname.values.all()]
 
                 # Get result if exists
-                result = models.ComponentResult.objects.filter(
-                    entry=entry,
-                    sample_component=sc
-                ).first()
+                result = results_by_sc.get(sc.id)
 
                 document_url = None
 
                 if result:
-                    result_document = result.documents.first()
+                    # documents are ordered by -created_at (model Meta)
+                    result_documents = result.documents.all()
+                    result_document = result_documents[0] if result_documents else None
 
                     if result_document and result_document.document:
                         document_url = request.build_absolute_uri(
@@ -3137,7 +3390,7 @@ class EntryAnalysesSchemaView(APIView):
                 any_result_entered = False
                 all_authorized = True
                 for sc in components:
-                    r = models.ComponentResult.objects.filter(entry=entry, sample_component=sc).first()
+                    r = results_by_sc.get(sc.id)
                     if not r or r.value in [None, ""]:
                         all_authorized = False
                     else:
@@ -3216,6 +3469,17 @@ class AnalysisResultSubmitView(TrackUserMixin, APIView):
         if entry.status == "hold":
             return Response(
                 {"error": "Entry is on hold. Results cannot be submitted."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        # ---------------------------
+        # Released Status Check
+        # ---------------------------
+        if entry.status == "release":
+            return Response(
+                {
+                    "error": "Entry has been released. Results cannot be entered or modified."
+                },
                 status=status.HTTP_400_BAD_REQUEST
             )
 
@@ -3353,35 +3617,35 @@ class AnalysisResultSubmitView(TrackUserMixin, APIView):
                 valid_prep_found = False
                 invalid_preps = []
 
-                for prep in preps:
-                    # latest report
-                    latest_report = prep.reports.order_by('-created_at').first()
+                # for prep in preps:
+                #     # latest report
+                #     latest_report = prep.reports.order_by('-created_at').first()
 
-                    if not latest_report:
-                        invalid_preps.append({
-                            "prep_id": prep.prep_id,
-                            "reason": "no report"
-                        })
-                        continue
+                #     if not latest_report:
+                #         invalid_preps.append({
+                #             "prep_id": prep.prep_id,
+                #             "reason": "no report"
+                #         })
+                #         continue
 
-                    if latest_report.expiry_date and latest_report.expiry_date >= today:
-                        valid_prep_found = True
-                        break
-                    else:
-                        invalid_preps.append({
-                            "prep_id": prep.prep_id,
-                            "reason": "expired"
-                        })
+                #     if latest_report.expiry_date and latest_report.expiry_date >= today:
+                #         valid_prep_found = True
+                #         break
+                #     else:
+                #         invalid_preps.append({
+                #             "prep_id": prep.prep_id,
+                #             "reason": "expired"
+                #         })
 
-                # ❌ if ALL invalid
-                if not valid_prep_found:
-                    return Response(
-                        {
-                            "error": "Cannot save results: All associated preparations are invalid.",
-                            "details": invalid_preps
-                        },
-                        status=status.HTTP_400_BAD_REQUEST
-                    )
+                #  if ALL invalid
+                # if not valid_prep_found:
+                #     return Response(
+                #         {
+                #             "error": "Cannot save results: All associated preparations are invalid.",
+                #             "details": invalid_preps
+                #         },
+                #         status=status.HTTP_400_BAD_REQUEST
+                #     )
 
             # ---------------------------
             #  Instrument Status Check
@@ -3888,7 +4152,8 @@ class MultiDynamicReportSchemaView(APIView):
         return Response({"reports": report_schemas})
 
 
-class ActivityViewSet(viewsets.ModelViewSet, ExcelExportMixin):
+class ActivityViewSet(ReadOptimizedViewSetMixin, viewsets.ModelViewSet, ExcelExportMixin):
+    read_select_related = ('user',)
     queryset = models.Activity.objects.all().order_by("-created_at")
     serializer_class = ActivitySerializer
     permission_classes = [IsAuthenticated, HasModulePermission]
@@ -3904,16 +4169,27 @@ class ActivityViewSet(viewsets.ModelViewSet, ExcelExportMixin):
         writer = csv.writer(buffer)
 
         # ✅ Write header
-        writer.writerow(["User Name", "Model Name", "Object ID", "Action", "Description", "Created At"])
+        writer.writerow([
+            "User Name", "Model Name", "Object ID", "Action", "Description",
+            "Changes", "Extra", "Method", "Path", "Status Code", "IP Address",
+            "Request ID", "Created At",
+        ])
 
         # ✅ Write rows
-        for activity in activities:
+        for activity in activities.select_related("user").iterator():
             writer.writerow([
                 activity.user.name if activity.user else "Anonymous",
                 activity.model_name,
                 activity.object_id or "",
                 activity.action,
                 activity.description or "",
+                json.dumps(activity.changes, default=str) if activity.changes else "",
+                json.dumps(activity.extra, default=str) if activity.extra else "",
+                activity.method or "",
+                activity.path or "",
+                activity.status_code or "",
+                activity.ip_address or "",
+                activity.request_id or "",
                 activity.created_at.strftime("%Y-%m-%d %H:%M:%S") if activity.created_at else "",
             ])
 
@@ -4417,18 +4693,34 @@ class AnalyticsAPIView(APIView):
             product_types = [pt.strip() for pt in product_type.split(",") if pt.strip()]
             if product_types:
                 filtered_entries = []
-                for entry in entries_qs:
-                    form = entry.form
+                # Per-request memos: forms and products repeat across entries.
+                link_fields_by_form = {}
+                product_type_by_id = {}
+                _missing = object()
+                for entry in entries_qs.only("id", "form_id", "data"):
                     include_entry = False
-                    for pf in form.fields.filter(field_property="link_to_table"):
+                    if entry.form_id not in link_fields_by_form:
+                        link_fields_by_form[entry.form_id] = list(
+                            models.SampleField.objects.filter(
+                                sample_form_id=entry.form_id,
+                                field_property="link_to_table",
+                            )
+                        )
+                    for pf in link_fields_by_form[entry.form_id]:
                         value = entry.data.get(pf.field_name)
                         if value is not None:
                             values = value if isinstance(value, list) else [value]
                             for v in values:
                                 try:
                                     product_id = int(v)
-                                    product_obj = models.Product.objects.get(id=product_id)
-                                    if product_obj.product_type in product_types:
+                                    if product_id not in product_type_by_id:
+                                        product_obj = models.Product.objects.filter(id=product_id).first()
+                                        product_type_by_id[product_id] = (
+                                            product_obj.product_type if product_obj else _missing
+                                        )
+                                    if product_type_by_id[product_id] is _missing:
+                                        raise models.Product.DoesNotExist
+                                    if product_type_by_id[product_id] in product_types:
                                         include_entry = True
                                         break
                                 except (ValueError, models.Product.DoesNotExist):
@@ -5139,6 +5431,7 @@ class AddCommentToRequest(APIView):
 
 from io import BytesIO
 from pypdf import PdfReader, PdfWriter
+
 class DynamicFormEntryCompactTicketPDFView(APIView):
     """
     GET /api/samples/compact-ticket-pdf/?sample_id=&download=true
@@ -5149,11 +5442,18 @@ class DynamicFormEntryCompactTicketPDFView(APIView):
         download = request.query_params.get("download")
 
         if not sample_id:
-            return Response({"error": "sample_id required"}, status=400)
+            return Response(
+                {"error": "sample_id required"},
+                status=400
+            )
 
-        entry = get_object_or_404(models.DynamicFormEntry, id=sample_id)
+        entry = get_object_or_404(
+            models.DynamicFormEntry,
+            id=sample_id
+        )
 
         # ---------------- SERIALIZED DATA ----------------
+
         from .serializers import DynamicFormEntrySerializer
 
         serializer = DynamicFormEntrySerializer(
@@ -5162,16 +5462,58 @@ class DynamicFormEntryCompactTicketPDFView(APIView):
         )
 
         serialized_data = serializer.data
-        formatted_data = serialized_data.get("data", {})
+        formatted_data = serialized_data.get("data", {}) or {}
+
+        # ---------------- LABEL FIELD DATA ----------------
+
+        def get_field(*keys, default=""):
+            for key in keys:
+                value = formatted_data.get(key)
+                if value not in (None, ""):
+                    return value
+            return default
 
         product_name = (
-            formatted_data.get("Product")
-            or formatted_data.get("product")
-            or ""
+            get_field("Product", "product", "Product Name", "product_name")
+        )
+
+        batch_number = get_field(
+            "Batch Number",
+            "batch_number",
+            "Batch"
+        )
+
+        product_type = get_field(
+            "Product Type",
+            "product_type"
+        )
+
+        expiration_date = get_field(
+            "Expiration Date",
+            "Expiry Date",
+            "exp_date",
+            "expiration_date"
+        )
+
+        manufacturing_date = get_field(
+            "Manufacturing Date",
+            "Mfg Date",
+            "mfg_date",
+            "manufacturing_date"
+        )
+
+        sampled_by = get_field(
+            "Sampled By",
+            "Sampled by",
+            "sampled_by",
+            "Sample By"
         )
 
         # ---------------- QR CODE ----------------
-        qr_url = f"{settings.FRONTEND_BASE_URL}/sample-details/{entry.id}"
+
+        qr_url = (
+            f"{settings.FRONTEND_BASE_URL}/sample-details/{entry.id}"
+        )
 
         qr = qrcode.QRCode(
             box_size=3,
@@ -5188,10 +5530,81 @@ class DynamicFormEntryCompactTicketPDFView(APIView):
 
         buffer = BytesIO()
         img.save(buffer, format="PNG")
-        qr_base64 = base64.b64encode(buffer.getvalue()).decode()
+
+        qr_base64 = base64.b64encode(
+            buffer.getvalue()
+        ).decode()
+
         buffer.close()
 
+        # ---------------- COMMON LABEL HTML ----------------
+
+        def generate_label(label_title):
+
+            return f"""
+            <div class="label">
+
+                <div class="qr">
+
+                    <img
+                        src="data:image/png;base64,{qr_base64}"
+                        width="28mm"
+                        height="28mm"
+                    >
+
+                    <div class="label-title">
+                        {label_title}
+                    </div>
+
+                </div>
+
+                <div class="details">
+
+                    <!-- 1. PRODUCT NAME -->
+
+                    <strong>
+                        {product_name}
+                    </strong>
+
+                    <!-- 2. ID -->
+
+                    <div>
+                        ID: {entry.sample_text_id}
+                    </div>
+
+                    <!-- 3. BATCH NUMBER -->
+
+                    <div>
+                        Batch Number: {batch_number}
+                    </div>
+
+                    <!-- 4. PRODUCT TYPE -->
+
+                    <div>
+                        Product Type: {product_type}
+                    </div>
+
+                    <!-- 5. EXPIRATION + MANUFACTURING DATE -->
+
+                    <div class="date-row">
+                        Expiration Date: {expiration_date}
+                        &nbsp; | &nbsp;
+                        Manufacturing Date: {manufacturing_date}
+                    </div>
+
+                    <!-- 6. SAMPLED BY -->
+
+                    <div>
+                        Sampled By: {sampled_by}
+                    </div>
+
+                </div>
+
+            </div>
+            """
+
         # ---------------- HTML ----------------
+
         html_content = f"""
         <!DOCTYPE html>
         <html>
@@ -5233,7 +5646,7 @@ class DynamicFormEntryCompactTicketPDFView(APIView):
             overflow: hidden;
         }}
 
-        /* ---------------- QR HALF ---------------- */
+        /* ---------------- QR SECTION ---------------- */
 
         .qr {{
             width: 30%;
@@ -5245,22 +5658,6 @@ class DynamicFormEntryCompactTicketPDFView(APIView):
             justify-content: center;
 
             flex-shrink: 0;
-        }}
-
-        .details {{
-            width: 70%;
-            height: 34.5mm;
-
-            box-sizing: border-box;
-            padding-left: 1mm;
-
-            line-height: 1.2;
-            font-size: 18px;
-
-            overflow: hidden;
-
-            word-wrap: break-word;
-            overflow-wrap: break-word;
         }}
 
         .qr img {{
@@ -5279,22 +5676,41 @@ class DynamicFormEntryCompactTicketPDFView(APIView):
             text-align: center;
         }}
 
-        /* ---------------- TEXT HALF ---------------- */
+        /* ---------------- DETAILS SECTION ---------------- */
 
+        .details {{
+            flex: 1;
+            height: 34.5mm;
+            box-sizing: border-box;
+            padding: 1mm 0 1mm 1mm;
+
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+
+            font-size: 10px;
+            line-height: 1.3;
+
+            overflow: hidden;
+            overflow-wrap: break-word;
+        }}
 
         .details strong {{
             display: block;
-
             font-size: 13px;
-
+            font-weight: bold;
             line-height: 1.15;
-
-            margin-bottom: 1mm;
         }}
 
-        .details span {{
+        .details div {{
             font-size: 10px;
-            line-height: 1.2;
+            line-height: 1.3;
+        }}
+
+        .date-row {{
+            font-size: 8px !important;
+            white-space: normal;
+            overflow-wrap: anywhere;
         }}
 
         </style>
@@ -5303,96 +5719,13 @@ class DynamicFormEntryCompactTicketPDFView(APIView):
 
         <body>
 
-        <!-- ================= LAB SAMPLE LABEL ================= -->
+            <!-- LAB SAMPLE LABEL -->
 
-        <div class="label">
+            {generate_label("Lab Sample Label")}
 
-            <div class="qr">
+            <!-- RETAINING LABEL -->
 
-                <img
-                    src="data:image/png;base64,{qr_base64}"
-                    width="28mm"
-                    height="28mm"
-                >
-
-                <div class="label-title">
-                    Lab Sample Label
-                </div>
-
-            </div>
-
-            <div class="details">
-
-                <strong>
-                    {product_name}
-                </strong>
-
-                <span>
-                    ID: {entry.sample_text_id}
-                </span>
-                <br/>
-        """
-
-        # ---------------- FORMATTED DATA ----------------
-
-        for k, v in formatted_data.items():
-            html_content += f"""
-                <span>
-                    {k}: {v}
-                </span>
-                <br/>
-            """
-
-        html_content += """
-            </div>
-
-        </div>
-
-
-        <!-- ================= RETAINING LABEL ================= -->
-
-        <div class="label">
-
-            <div class="qr">
-
-                <img
-                    src="data:image/png;base64,""" + qr_base64 + """"
-                    width="28mm"
-                    height="28mm"
-                >
-
-                <div class="label-title">
-                    Retaining Label
-                </div>
-
-            </div>
-
-            <div class="details">
-
-                <strong>
-        """ + str(product_name) + """
-                </strong>
-
-                <span>
-                    ID: """ + str(entry.sample_text_id) + """
-                </span>
-                <br/>
-        """
-
-        # ---------------- FORMATTED DATA ----------------
-
-        for k, v in formatted_data.items():
-            html_content += f"""
-                <span>
-                    {k}: {v}
-                </span>
-                <br/>
-            """
-
-        html_content += """
-            </div>
-
-        </div>
+            {generate_label("Retaining Label")}
 
         </body>
         </html>
@@ -5407,41 +5740,44 @@ class DynamicFormEntryCompactTicketPDFView(APIView):
 
             temp_path = temp.name
 
-        HTML(string=html_content).write_pdf(
-            temp_path,
-            stylesheets=[
-                CSS(
-                    string="""
-                    @page {
-                        size: 100mm 37.5mm;
-                        margin: 0;
-                    }
-                    """
-                )
-            ]
-        )
+        try:
 
-        # ---------------- ROTATE PDF ----------------
+            HTML(
+                string=html_content,
+                base_url=settings.BASE_DIR
+            ).write_pdf(
+                temp_path,
+                stylesheets=[
+                    CSS(
+                        string="""
+                        @page {
+                            size: 100mm 37.5mm;
+                            margin: 0;
+                        }
+                        """
+                    )
+                ]
+            )
 
-        reader = PdfReader(temp_path)
-        writer = PdfWriter()
+            # ---------------- ROTATE PDF ----------------
 
-        for page in reader.pages:
+            reader = PdfReader(temp_path)
+            writer = PdfWriter()
 
-            try:
+            for page in reader.pages:
+
                 page.rotate(90)
-            except:
-                page.rotate_clockwise(90)
+                writer.add_page(page)
 
-            writer.add_page(page)
+            output = BytesIO()
 
-        output = BytesIO()
+            writer.write(output)
+            output.seek(0)
 
-        writer.write(output)
+        finally:
 
-        output.seek(0)
-
-        os.remove(temp_path)
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
 
         # ---------------- RESPONSE ----------------
 
@@ -5454,7 +5790,7 @@ class DynamicFormEntryCompactTicketPDFView(APIView):
 
         response["Content-Disposition"] = (
             f'attachment; filename="{filename}"'
-            if download
+            if download == "true"
             else f'inline; filename="{filename}"'
         )
 
@@ -5727,7 +6063,8 @@ class DynamicFormEntryQCReportPDFView(APIView):
         return response
 
         
-class GeneratedReportViewSet(viewsets.ModelViewSet, ExcelExportMixin):
+class GeneratedReportViewSet(ReadOptimizedViewSetMixin, viewsets.ModelViewSet, ExcelExportMixin):
+    read_select_related = ('sample', 'template')
     """
     API endpoint to view or edit generated reports
     """
@@ -5753,7 +6090,33 @@ class InvestigationViewSet(viewsets.ModelViewSet, ExcelExportMixin):
         if sample_id:
             qs = qs.filter(sample_id=sample_id)
         return qs
-    
+
+    # -----------------------------
+    # Accept / Not Accept Investigation
+    # -----------------------------
+    @action(detail=True, methods=["post"])
+    def accept(self, request, pk=None):
+        """
+        POST /api/investigations/{id}/accept/
+        Body: {"is_accepted": true|false, "remarks": "optional"}
+        Records whether the investigation was accepted, by whom and when.
+        """
+        investigation = self.get_object()
+
+        is_accepted = request.data.get("is_accepted")
+        if isinstance(is_accepted, str):
+            is_accepted = {"true": True, "false": False}.get(is_accepted.lower())
+        if not isinstance(is_accepted, bool):
+            return Response({"error": "is_accepted must be true or false"}, status=status.HTTP_400_BAD_REQUEST)
+
+        investigation.acceptance_status = "accepted" if is_accepted else "not_accepted"
+        investigation.accepted_by = request.user
+        investigation.accepted_at = timezone.now()
+        investigation.acceptance_remarks = request.data.get("remarks")
+        investigation.save(update_fields=["acceptance_status", "accepted_by", "accepted_at", "acceptance_remarks"])
+
+        return Response(self.get_serializer(investigation).data)
+
     # -----------------------------
     # Generate Follow-up Sample
     # -----------------------------
@@ -5793,7 +6156,10 @@ class InvestigationViewSet(viewsets.ModelViewSet, ExcelExportMixin):
 
 
 
-class PreparationViewSet(viewsets.ModelViewSet, ExcelExportMixin):
+class PreparationViewSet(ReadOptimizedViewSetMixin, viewsets.ModelViewSet, ExcelExportMixin):
+    def get_read_prefetches(self):
+        return ["reports", "attachments"]
+
     queryset = models.Preparation.objects.all().order_by("-created_at")
     serializer_class = PreparationSerializer
     permission_classes = [IsAuthenticated, HasModulePermission]
@@ -5897,19 +6263,32 @@ class PreparationLabelPDFView(APIView):
             padding:0;
         }}
 
-        .label {
+        .label {{
+            width: 100mm;
+            height: 37.5mm;
+            box-sizing: border-box;
+
             display: flex;
             flex-direction: row;
+            align-items: stretch;
+
+            margin: 0;
+            padding: 1.5mm;
             gap: 2mm;
-            padding: 1mm;
-            height: 35mm;
-            box-sizing: border-box;
-        }
+
+            overflow: hidden;
+        }}
 
         .qr {
-            width: 50%;
-            text-align: center;
-            flex: none;
+            width: 30%;
+            height: 34.5mm;
+
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+
+            flex-shrink: 0;
         }
 
         .details {
@@ -5979,7 +6358,10 @@ class PreparationLabelPDFView(APIView):
 
         return response
 
-class TrainingViewSet(viewsets.ModelViewSet, ExcelExportMixin):
+class TrainingViewSet(ReadOptimizedViewSetMixin, viewsets.ModelViewSet, ExcelExportMixin):
+    def get_read_prefetches(self):
+        return ["analyses", user_trainings_prefetch()]
+
     queryset = models.Training.objects.all()
     serializer_class = TrainingSerializer
     permission_classes = [IsAuthenticated, HasModulePermission]
@@ -6011,7 +6393,11 @@ class DocumentUploadView(APIView):
 
 
 import traceback
-class IncomingMaterialSampleInspectionViewSet(viewsets.ModelViewSet, ExcelExportMixin):
+class IncomingMaterialSampleInspectionViewSet(ReadOptimizedViewSetMixin, viewsets.ModelViewSet, ExcelExportMixin):
+    read_select_related = ('material',)
+    def get_read_prefetches(self):
+        return [inspection_samples_prefetch()]
+
     queryset = models.IncomingMaterialSampleInspection.objects.all()
     serializer_class = IncomingMaterialSampleInspectionSerializer
     pagination_class = CustomPageNumberPagination
@@ -6036,6 +6422,11 @@ class IncomingMaterialSampleInspectionViewSet(viewsets.ModelViewSet, ExcelExport
             inspection,
             self.request
         )
+        create_inspection_updated_notification(inspection, self.request.user)
+
+    def perform_destroy(self, instance):
+        create_inspection_deleted_notification(instance, self.request.user)
+        instance.delete()
 
 
     @action(detail=True, methods=["post"], url_path="approve")
@@ -7200,6 +7591,27 @@ class SampleAnalysisResultViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated, HasModulePermission]
     pagination_class = CustomPageNumberPagination
 
+    @staticmethod
+    def _log_review(results, new_status, user):
+        """queryset.update() bypasses signals -> log each result explicitly."""
+        for result_id, old_status in results.values_list("id", "status"):
+            log_activity(
+                user=user,
+                action="status_change",
+                model_name="SampleAnalysisResult",
+                object_id=result_id,
+                description=(
+                    f"SampleAnalysisResult #{result_id} status changed: "
+                    f"{old_status} -> {new_status}"
+                ),
+                changes={
+                    "old": {"status": old_status},
+                    "new": {"status": new_status},
+                },
+                extra={"reviewed_by": user.id},
+                on_commit=True,
+            )
+
     @action(detail=True, methods=["post"], url_path="review")
     def review(self, request, pk=None):
 
@@ -7229,6 +7641,7 @@ class SampleAnalysisResultViewSet(viewsets.ModelViewSet):
         # -------------------------
         if action == "reject":
 
+            self._log_review(sample_results, "rejected", request.user)
             sample_results.update(
                 status="rejected",
                 reviewed_by=request.user,
@@ -7330,6 +7743,7 @@ class SampleAnalysisResultViewSet(viewsets.ModelViewSet):
 
                 updated += 1
 
+            self._log_review(sample_results, "approved", request.user)
             sample_results.update(
                 status="approved",
                 reviewed_by=request.user,
