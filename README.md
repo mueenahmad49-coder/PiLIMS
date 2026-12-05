@@ -1,5 +1,4 @@
 # PiLIMS
-<<<<<<< HEAD
 
 ### 1. Clone the Repository
 
@@ -40,5 +39,3 @@ python manage.py migrate
 ```bash
 python manage.py runserver
 ```
-=======
->>>>>>> origin/upstream-hamid
