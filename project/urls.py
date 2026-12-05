@@ -14,8 +14,10 @@ def View404(request, *args, **kwargs):
 
 urlpatterns = [
     
+    
     path("admin/", admin.site.urls),
     path("api/", include("app.urls")),
+    path("api/ai/", include("ai.urls")),
     # path("events/", include("django_eventstream.urls")),
 
 ] + static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)

@@ -43,7 +43,8 @@ INSTALLED_APPS = [
     # "django_celery_beat",
 
     # project apps
-    "app.apps.AppConfig",
+  "app.apps.AppConfig",
+    "ai.apps.AiConfig",
 ]
 
 AUTH_USER_MODEL = "app.User"
